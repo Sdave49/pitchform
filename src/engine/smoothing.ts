@@ -3,12 +3,14 @@ import type { LandmarkSample } from '../types/report'
 export interface OneEuroOptions {
   /** Minimum cutoff frequency in Hz (lower = smoother when stationary). */
   minCutoff?: number
-  /** Speed coefficient for normalized [0, 1] coordinates (higher = less lag during fast cuts/landings). */
+  /** Speed coefficient for normalized [0, 1] coordinates (higher = less lag during fast cuts). */
   beta?: number
   /** Derivative cutoff frequency in Hz. */
   dCutoff?: number
   /** Reset filter state if frame gap exceeds this threshold (seconds). */
   maxGapSec?: number
+  /** Minimum landmark visibility required to update filter state (holds last valid point below). */
+  minVisibility?: number
 }
 
 const DEFAULT_OPTIONS: Required<OneEuroOptions> = {
@@ -16,6 +18,7 @@ const DEFAULT_OPTIONS: Required<OneEuroOptions> = {
   beta: 4.0,
   dCutoff: 1.0,
   maxGapSec: 0.5,
+  minVisibility: 0.25,
 }
 
 function smoothingFactor(dtSec: number, cutoffHz: number): number {
@@ -40,8 +43,7 @@ function sanitizeLandmark(lm: LandmarkSample): LandmarkSample {
 }
 
 /**
- * Pure TypeScript implementation of the One Euro Filter (Casiez et al., 2012).
- * Tuned for normalized [0, 1] pose landmark coordinates.
+ * Pure TypeScript One Euro Filter (Casiez et al., 2012) tuned for normalized [0, 1] coordinates.
  */
 export class OneEuroFilter1D {
   private readonly minCutoff: number
@@ -59,7 +61,9 @@ export class OneEuroFilter1D {
     const rawDCutoff = options.dCutoff ?? DEFAULT_OPTIONS.dCutoff
     const rawMaxGap = options.maxGapSec ?? DEFAULT_OPTIONS.maxGapSec
 
-    this.minCutoff = Number.isFinite(rawMinCutoff) ? Math.max(1e-4, rawMinCutoff) : DEFAULT_OPTIONS.minCutoff
+    this.minCutoff = Number.isFinite(rawMinCutoff)
+      ? Math.max(1e-4, rawMinCutoff)
+      : DEFAULT_OPTIONS.minCutoff
     this.beta = Number.isFinite(rawBeta) ? Math.max(0, rawBeta) : DEFAULT_OPTIONS.beta
     this.dCutoff = Number.isFinite(rawDCutoff) ? Math.max(1e-4, rawDCutoff) : DEFAULT_OPTIONS.dCutoff
     this.maxGapSec = Number.isFinite(rawMaxGap) ? Math.max(0.05, rawMaxGap) : DEFAULT_OPTIONS.maxGapSec
@@ -107,6 +111,14 @@ export class OneEuroFilter1D {
     return filtered
   }
 
+  hasState(): boolean {
+    return this.prevFiltered !== null
+  }
+
+  getLastValue(): number | null {
+    return this.prevFiltered
+  }
+
   reset(): void {
     this.lastTimestampSec = null
     this.prevRaw = null
@@ -126,14 +138,21 @@ export class LandmarkSmoother {
   private filters: AxisFilters[] = []
   private lastTimestampSec: number | null = null
   private lastOutput: LandmarkSample[] | null = null
+  private lastHeldCount = 0
 
   constructor(options: OneEuroOptions = {}) {
+    const rawMinVis = options.minVisibility ?? DEFAULT_OPTIONS.minVisibility
     this.options = {
       minCutoff: options.minCutoff ?? DEFAULT_OPTIONS.minCutoff,
       beta: options.beta ?? DEFAULT_OPTIONS.beta,
       dCutoff: options.dCutoff ?? DEFAULT_OPTIONS.dCutoff,
       maxGapSec: options.maxGapSec ?? DEFAULT_OPTIONS.maxGapSec,
+      minVisibility: Number.isFinite(rawMinVis) ? clampVisibility(rawMinVis) : DEFAULT_OPTIONS.minVisibility,
     }
+  }
+
+  getLastHeldCount(): number {
+    return this.lastHeldCount
   }
 
   private rebuildFilters(count: number): void {
@@ -145,8 +164,12 @@ export class LandmarkSmoother {
   }
 
   smooth(landmarks: readonly LandmarkSample[], timestampMs: number): LandmarkSample[] {
-    if (landmarks.length === 0) return []
+    if (landmarks.length === 0) {
+      this.lastHeldCount = 0
+      return []
+    }
     if (!Number.isFinite(timestampMs)) {
+      this.lastHeldCount = 0
       return landmarks.map(sanitizeLandmark)
     }
 
@@ -165,17 +188,35 @@ export class LandmarkSmoother {
       }
     }
 
+    let held = 0
     const smoothed: LandmarkSample[] = landmarks.map((lm, idx) => {
       const axis = this.filters[idx]
+      const vis = clampVisibility(lm.visibility)
+
+      // Visibility-gated hold: avoid feeding occluded hallucinated jumps into filter derivatives.
+      if (vis < this.options.minVisibility) {
+        if (axis.x.hasState() && axis.y.hasState() && axis.z.hasState()) {
+          held += 1
+          return {
+            x: axis.x.getLastValue() ?? 0,
+            y: axis.y.getLastValue() ?? 0,
+            z: axis.z.getLastValue() ?? 0,
+            visibility: vis,
+          }
+        }
+        const safe = sanitizeLandmark(lm)
+        return { ...safe, visibility: vis }
+      }
+
       return {
         x: axis.x.filter(lm.x, timestampSec),
         y: axis.y.filter(lm.y, timestampSec),
         z: axis.z.filter(lm.z, timestampSec),
-        // Keep visibility unfiltered so quality gates react immediately to dropouts.
-        visibility: clampVisibility(lm.visibility),
+        visibility: vis,
       }
     })
 
+    this.lastHeldCount = held
     this.lastTimestampSec = timestampSec
     this.lastOutput = smoothed
     return smoothed.map((pt) => ({ ...pt }))
@@ -189,5 +230,6 @@ export class LandmarkSmoother {
     }
     this.lastTimestampSec = null
     this.lastOutput = null
+    this.lastHeldCount = 0
   }
 }

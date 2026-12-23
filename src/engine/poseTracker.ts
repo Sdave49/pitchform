@@ -9,9 +9,19 @@ export interface PoseTrackerInfo {
   delegate: 'GPU' | 'CPU'
   wasmSource: 'local' | 'cdn'
   modelSource: 'local' | 'cdn'
+  gpuFailover: boolean
+  totalErrors: number
+}
+
+export interface PoseDetectionOutput {
+  landmarks: LandmarkSample[]
+  worldLandmarks: LandmarkSample[] | null
+  inferenceMs: number
+  delegate: 'GPU' | 'CPU'
 }
 
 const CDN_WASM_URL = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.5.0/wasm'
+const GPU_FAILOVER_THRESHOLD = 5
 
 const CDN_MODEL_PATHS: Record<ModelQuality, string> = {
   full: 'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task',
@@ -30,6 +40,17 @@ function clampVisibility(value: number | undefined): number {
   return value
 }
 
+function mapLandmarks(
+  raw: ReadonlyArray<{ x: number; y: number; z: number; visibility?: number }>,
+): LandmarkSample[] {
+  return raw.map((lm) => ({
+    x: lm.x,
+    y: lm.y,
+    z: lm.z,
+    visibility: clampVisibility(lm.visibility),
+  }))
+}
+
 export class PitchFormPoseTracker {
   private landmarker: PoseLandmarker | null = null
   private currentQuality: ModelQuality = 'full'
@@ -39,6 +60,10 @@ export class PitchFormPoseTracker {
   private lastMonotonicTimestampMs = -1
   private initToken = 0
   private consecutiveFrameErrors = 0
+  private totalFrameErrors = 0
+  private isRecovering = false
+  private gpuFailoverTriggered = false
+  private visionCache = new Map<string, WasmFileset>()
 
   getInfo(): PoseTrackerInfo {
     return {
@@ -46,26 +71,16 @@ export class PitchFormPoseTracker {
       delegate: this.delegateUsed,
       wasmSource: this.wasmSourceUsed,
       modelSource: this.modelSourceUsed,
+      gpuFailover: this.gpuFailoverTriggered,
+      totalErrors: this.totalFrameErrors,
     }
   }
 
-  /**
-   * Initializes (or switches) the PoseLandmarker instance safely.
-   * Returns false if superseded by a newer init() or close() call (e.g. React StrictMode).
-   */
-  async init(quality: ModelQuality = 'full'): Promise<boolean> {
-    if (this.landmarker && this.currentQuality === quality) {
-      return true
-    }
-
-    const token = ++this.initToken
-    if (this.landmarker) {
-      this.landmarker.close()
-      this.landmarker = null
-    }
-    this.lastMonotonicTimestampMs = -1
-    this.consecutiveFrameErrors = 0
-
+  private async createWithDelegate(
+    quality: ModelQuality,
+    delegates: ReadonlyArray<'GPU' | 'CPU'>,
+    token: number,
+  ): Promise<boolean> {
     const base = normalizeBaseUrl(import.meta.env.BASE_URL)
     const localWasmUrl = `${base}wasm`
     const localModelUrl = `${base}models/pose_landmarker_${quality}.task`
@@ -83,18 +98,17 @@ export class PitchFormPoseTracker {
       { wasmSource: 'cdn', wasmUrl: CDN_WASM_URL, modelSource: 'cdn', modelUrl: cdnModelUrl },
     ]
 
-    const visionCache = new Map<string, WasmFileset>()
     let lastError: unknown = null
 
     for (const attempt of attempts) {
-      for (const delegate of ['GPU', 'CPU'] as const) {
+      for (const delegate of delegates) {
         if (token !== this.initToken) return false
         try {
-          let vision = visionCache.get(attempt.wasmUrl)
+          let vision = this.visionCache.get(attempt.wasmUrl)
           if (!vision) {
             vision = await FilesetResolver.forVisionTasks(attempt.wasmUrl)
             if (token !== this.initToken) return false
-            visionCache.set(attempt.wasmUrl, vision)
+            this.visionCache.set(attempt.wasmUrl, vision)
           }
 
           const instance = await PoseLandmarker.createFromOptions(vision, {
@@ -134,13 +148,79 @@ export class PitchFormPoseTracker {
     )
   }
 
+  async init(quality: ModelQuality = 'full'): Promise<boolean> {
+    if (this.landmarker && this.currentQuality === quality) {
+      return true
+    }
+
+    const token = ++this.initToken
+    if (this.landmarker) {
+      this.landmarker.close()
+      this.landmarker = null
+    }
+    this.lastMonotonicTimestampMs = -1
+    this.consecutiveFrameErrors = 0
+    this.isRecovering = false
+    this.gpuFailoverTriggered = false
+
+    return this.createWithDelegate(quality, ['GPU', 'CPU'], token)
+  }
+
   /**
-   * Detects pose landmarks on the current video frame.
-   * Uses strictly increasing integer-ms timestamps for MediaPipe VIDEO mode only;
-   * pass the clip's true float timestamp separately to LandmarkSmoother.
+   * Re-initializes tracker state cleanly before a deterministic offline clip extraction
+   * so poses from a previous clip do not carry over across temporal buffers.
    */
-  detectFrame(video: HTMLVideoElement, timestampMs: number): LandmarkSample[] | null {
-    if (!this.landmarker || video.readyState < 2 || video.videoWidth === 0 || video.videoHeight === 0) {
+  async resetForNewClip(): Promise<boolean> {
+    const quality = this.currentQuality
+    const delegates: ReadonlyArray<'GPU' | 'CPU'> = this.gpuFailoverTriggered
+      ? ['CPU']
+      : [this.delegateUsed, 'CPU']
+    const token = ++this.initToken
+    if (this.landmarker) {
+      this.landmarker.close()
+      this.landmarker = null
+    }
+    this.lastMonotonicTimestampMs = -1
+    this.consecutiveFrameErrors = 0
+    this.isRecovering = false
+    return this.createWithDelegate(quality, delegates, token)
+  }
+
+  private async failoverToCpu(): Promise<void> {
+    if (this.isRecovering || this.gpuFailoverTriggered) return
+    this.isRecovering = true
+    this.gpuFailoverTriggered = true
+    const token = ++this.initToken
+    const quality = this.currentQuality
+
+    console.warn('[PitchForm] Repeated GPU inference errors detected; failing over to CPU delegate.')
+    if (this.landmarker) {
+      this.landmarker.close()
+      this.landmarker = null
+    }
+
+    try {
+      await this.createWithDelegate(quality, ['CPU'], token)
+    } catch (err) {
+      console.error('[PitchForm] CPU failover failed:', err)
+    } finally {
+      if (token === this.initToken) {
+        this.isRecovering = false
+      }
+    }
+  }
+
+  /**
+   * Full detection output returning 2D landmarks, 3D metric worldLandmarks, latency, and delegate.
+   */
+  detectPoseFrame(video: HTMLVideoElement, timestampMs: number): PoseDetectionOutput | null {
+    if (
+      this.isRecovering ||
+      !this.landmarker ||
+      video.readyState < 2 ||
+      video.videoWidth === 0 ||
+      video.videoHeight === 0
+    ) {
       return null
     }
 
@@ -148,29 +228,47 @@ export class PitchFormPoseTracker {
     const safeMs = Math.max(finiteMs, this.lastMonotonicTimestampMs + 1)
     this.lastMonotonicTimestampMs = safeMs
 
+    const t0 = performance.now()
     let result: PoseLandmarkerResult
     try {
       result = this.landmarker.detectForVideo(video, safeMs)
       this.consecutiveFrameErrors = 0
     } catch (err) {
       this.consecutiveFrameErrors += 1
+      this.totalFrameErrors += 1
       if (this.consecutiveFrameErrors === 1) {
-        console.warn('[PitchForm] Skipped frame detection due to decode/inference error:', err)
+        console.warn('[PitchForm] Skipped frame due to decode/inference error:', err)
+      }
+      if (
+        this.delegateUsed === 'GPU' &&
+        !this.gpuFailoverTriggered &&
+        this.consecutiveFrameErrors >= GPU_FAILOVER_THRESHOLD
+      ) {
+        void this.failoverToCpu()
       }
       return null
     }
+    const inferenceMs = performance.now() - t0
 
     const raw = result.landmarks[0]
     if (!raw || raw.length === 0) {
       return null
     }
 
-    return raw.map((lm) => ({
-      x: lm.x,
-      y: lm.y,
-      z: lm.z,
-      visibility: clampVisibility(lm.visibility),
-    }))
+    const rawWorld = result.worldLandmarks?.[0]
+    return {
+      landmarks: mapLandmarks(raw),
+      worldLandmarks: rawWorld && rawWorld.length > 0 ? mapLandmarks(rawWorld) : null,
+      inferenceMs,
+      delegate: this.delegateUsed,
+    }
+  }
+
+  /**
+   * Backward-compatible convenience wrapper returning only 2D landmarks.
+   */
+  detectFrame(video: HTMLVideoElement, timestampMs: number): LandmarkSample[] | null {
+    return this.detectPoseFrame(video, timestampMs)?.landmarks ?? null
   }
 
   close(): void {
@@ -181,5 +279,6 @@ export class PitchFormPoseTracker {
     }
     this.lastMonotonicTimestampMs = -1
     this.consecutiveFrameErrors = 0
+    this.isRecovering = false
   }
 }

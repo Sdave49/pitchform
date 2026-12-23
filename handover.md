@@ -1,16 +1,16 @@
-# PitchForm - Room Handover Spec (V1 Complete)
+# PitchForm - Room Handover Spec (v2.0 FYP Engine Core Complete)
 
 **Tagline:** Track your form. Protect your legs.
-**Repo:** `pitchform` | **Stack:** React 19 + TypeScript + Vite 8 + Tailwind v4 + Recharts + jsPDF + Vitest + Vercel
+**Branch:** `feat/v2-fyp-engine` (`main` locked at `v1.0.0`)
+**Stack:** React 19 + TypeScript + Vite 8 + Tailwind v4 + Recharts + jsPDF + Vitest + Vercel
 
-## Completed Phases
-- **Phase 0 (Batch 1):** Vite/React/TS/Tailwind v4/Vitest setup, `report.ts` v1 contract, local MediaPipe `.task` models (`full` + `heavy`).
-- **Phase 1 (Batches 2-3):** Local WASM runtime (unused `mask_tracker_wasm_*` trimmed), zero-dep One Euro Filter (`smoothing.ts`), `poseTracker.ts`, `CaptureStage.tsx` (live cam, upload, drag-drop, slow-mo `0.25x/0.5x/1x`, frame step, privacy mask, snapshot).
-- **Phase 2 (Batch 4):** Pure biomechanics engine (`metrics.ts`, `repDetector.ts`, `drills.ts`, `analyzeSession.ts`) with aspect-ratio correction and plane honesty.
-- **Phase 3 (Batch 5):** 3 synthetic demo sessions (`demoSessions.ts`), `ReportView.tsx` (Recharts), lazy `jsPDF` + JSON v1 export (`reportExport.ts`).
-- **Phase 4 (Batch 6):** `ValidationView.tsx` + `validationStats.ts` (Kinovea CSV, MAE, RMSE, Pearson r, ICC(2,1), Bland-Altman), lazy code splitting, `.github/workflows/ci.yml`, `vercel.json`, `README.md`.
+## Completed v2.0 Engine Core (Batches 7A - 7C)
+- **Signal Processing (`butterworth.ts`, `smoothing.ts`):** Zero-phase 4th-order Butterworth (`filtfilt` + Winter 2009 dual-pass cutoff correction + odd reflection), visibility-gated One Euro hold, automated Raw vs. 1E vs. Butterworth ablation.
+- **3D Tracking (`poseTracker.ts`):** Retains 33 metric `worldLandmarks`, GPU->CPU hot failover after 5 inference faults, clean `resetForNewClip()`.
+- **Clinical Biomechanics (`metrics.ts`, `repDetector.ts`, `drills.ts`, `analyzeSession.ts`):** 3D camera-yaw gate (`>15 deg` off-axis flag), scale-invariant frontal depth (`legSpanY / shoulderWidth`), IC onset walk-back, 0-40 ms early valgus burst, peak valgus angular velocity (`deg/s`), Trendelenburg pelvic drop, signed ipsilateral/contralateral trunk lean, pelvis-to-plant-foot cut offset, 6 protocols (adds DVJ Modified LESS & Sprint Deceleration).
+- **FYP Validation & Exports (`validationStats.ts`, `reportExport.ts`):** Stratified per-metric `ICC(2,1)` with pooled-range inflation detector, `SEM`, `MDC95`, proportional bias slope, 11-column per-frame CSV, FNV-1a reproducibility manifest, upgraded clinical PDF.
 
-## Next Milestones (Real-World Validation & V2)
-1. Push to GitHub and deploy to Vercel (`vercel.json` ready).
-2. Film 10-15 football peers, measure reference angles in Kinovea, and publish real MAE/ICC(2,1)/Bland-Altman results.
-3. V2 options: Dual-clip side-by-side compare, WebCodecs annotated MP4 export, optional ONNX drill classifier, and `externalSensorSync` adapter for the team wearable brace.
+## Next Batches
+- **Batch 8:** Anti-AI-Slop Studio Redesign (VALD/Hudl matte obsidian) + Deterministic 0-Drop Slow-Mo Extractor + Clip Trim Handles + 3s/5s Live Countdown + Animated Reference Trial Replay + Angle Arcs/Plumb Line/Protractor + Bidirectional Video <-> Chart Sync + Per-Rep Peak Snapshots.
+- **Batch 9:** IndexedDB Athlete Vault + Trends + Dual-Clip Sync Compare + Live Audio Coach + Stratified Validation Lab UI.
+- **Batch 10:** Telemetry/Lab Drawer + Waveform-Embedded PDF + Annotated Slow-Mo Clip Export + `v2.0.0` Merge/Tag & Vercel Ship.
