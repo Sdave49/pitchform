@@ -1,5 +1,5 @@
 import { Suspense, lazy, useCallback, useMemo, useState } from 'react'
-import { Activity, FlaskConical, PlayCircle } from 'lucide-react'
+import { Activity, Box, FlaskConical, PlayCircle } from 'lucide-react'
 import { CaptureStage } from './components/CaptureStage'
 import type { ExternalSeekRequest } from './components/CaptureStage'
 import { analyzeSession } from './engine/analyzeSession'
@@ -12,11 +12,14 @@ import type { CameraPlane, CaptureMode, DrillId, FilterMethod } from './types/re
 const ReportView = lazy(() =>
   import('./components/ReportView').then((m) => ({ default: m.ReportView })),
 )
+const Dual3dStudio = lazy(() =>
+  import('./components/Dual3dStudio').then((m) => ({ default: m.Dual3dStudio })),
+)
 const ValidationView = lazy(() =>
   import('./components/ValidationView').then((m) => ({ default: m.ValidationView })),
 )
 
-type AppTab = 'analyzer' | 'validation'
+type AppTab = 'analyzer' | 'stereo3d' | 'validation'
 
 const FILTER_OPTIONS: ReadonlyArray<{ id: FilterMethod; label: string }> = [
   { id: 'butterworth_zero_phase', label: 'Butterworth 0-Phase' },
@@ -89,7 +92,6 @@ export function App() {
 
   return (
     <div className="min-h-screen bg-obsidian text-zinc-100">
-      {/* Compact 48px Studio Instrument Header */}
       <header className="sticky top-0 z-20 border-b border-hairline bg-obsidian/95 backdrop-blur">
         <div className="mx-auto flex h-12 max-w-[1400px] items-center justify-between gap-4 px-4">
           <div className="flex items-center gap-3">
@@ -101,7 +103,7 @@ export function App() {
                 PITCHFORM
               </span>
               <span className="hidden font-mono text-[10px] uppercase tracking-widest text-zinc-500 sm:inline">
-                BIOMECHANICS ENGINE v2.0
+                BIOMECHANICS ENGINE v3.0
               </span>
             </div>
           </div>
@@ -118,7 +120,19 @@ export function App() {
                 }`}
               >
                 <Activity className="h-3.5 w-3.5" />
-                Analyzer
+                2D Studio
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveTab('stereo3d')}
+                className={`inline-flex items-center gap-1.5 rounded px-2.5 py-1 font-medium transition ${
+                  activeTab === 'stereo3d'
+                    ? 'bg-accent-orange font-semibold text-zinc-950'
+                    : 'text-zinc-400 hover:text-zinc-100'
+                }`}
+              >
+                <Box className="h-3.5 w-3.5" />
+                Dual-Phone 3D
               </button>
               <button
                 type="button"
@@ -139,10 +153,14 @@ export function App() {
                 <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
                 LOCAL ON-DEVICE
               </span>
-              <span className="text-zinc-700">|</span>
-              <span className="uppercase text-zinc-300">
-                {activeMode === 'live' ? 'LIVE' : 'OFFLINE'}
-              </span>
+              {activeTab === 'analyzer' && (
+                <>
+                  <span className="text-zinc-700">|</span>
+                  <span className="uppercase text-zinc-300">
+                    {activeMode === 'live' ? 'LIVE' : 'OFFLINE'}
+                  </span>
+                </>
+              )}
             </div>
           </div>
         </div>
@@ -151,7 +169,6 @@ export function App() {
       <main className="mx-auto max-w-[1400px] space-y-4 px-4 py-4">
         {activeTab === 'analyzer' ? (
           <>
-            {/* Protocol Selector + Instrument Config Row */}
             <section className="space-y-2.5">
               <div className="grid gap-1.5 sm:grid-cols-3 lg:grid-cols-6">
                 {DRILLS.map((drill) => {
@@ -177,7 +194,6 @@ export function App() {
               </div>
 
               <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-hairline bg-surface px-3 py-2 text-[11px]">
-                {/* Plane, Filter & Horizon Controls */}
                 <div className="flex flex-wrap items-center gap-3">
                   <div className="flex items-center gap-1.5">
                     <span className="font-mono text-[10px] uppercase text-zinc-500">PLANE</span>
@@ -232,7 +248,6 @@ export function App() {
                   </label>
                 </div>
 
-                {/* Reference Trials Loader */}
                 <div className="flex flex-wrap items-center gap-1.5">
                   <span className="inline-flex items-center gap-1 font-mono text-[10px] uppercase text-zinc-500">
                     <PlayCircle className="h-3.5 w-3.5 text-zinc-400" />
@@ -253,7 +268,6 @@ export function App() {
               </div>
             </section>
 
-            {/* Unified Studio Capture Stage + Telemetry Rail */}
             <CaptureStage
               drill={activeDrill}
               cameraPlane={cameraPlane}
@@ -265,7 +279,6 @@ export function App() {
               onPlaybackTimeChange={setPlaybackTimeSec}
             />
 
-            {/* Synchronized Clinical Session Report */}
             {analysis && (
               <Suspense
                 fallback={
@@ -286,6 +299,16 @@ export function App() {
               </Suspense>
             )}
           </>
+        ) : activeTab === 'stereo3d' ? (
+          <Suspense
+            fallback={
+              <div className="rounded-lg border border-hairline bg-surface p-6 text-center font-mono text-xs text-zinc-500">
+                LOADING DUAL-PHONE 3D STUDIO...
+              </div>
+            }
+          >
+            <Dual3dStudio />
+          </Suspense>
         ) : (
           <Suspense
             fallback={
@@ -299,7 +322,7 @@ export function App() {
         )}
 
         <footer className="border-t border-hairline pt-3 pb-4 text-center font-mono text-[10px] text-zinc-600">
-          PITCHFORM v2.0 // MOVEMENT-QUALITY SCREENING TOOL (NOT A MEDICAL DIAGNOSTIC OR ACL TEAR PREDICTOR) // 100% LOCAL EXECUTION
+          PITCHFORM v3.0 // MOVEMENT-QUALITY &amp; 3D KINEMATICS SCREENING TOOL (NOT A MEDICAL DIAGNOSTIC) // 100% LOCAL EXECUTION
         </footer>
       </main>
     </div>
