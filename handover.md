@@ -1,16 +1,15 @@
-# PitchForm - Room Handover Spec (v2.0 FYP Engine Core Complete)
+# PitchForm - Release Handover (v3.0.0 Shipped)
 
-**Tagline:** Track your form. Protect your legs.
-**Branch:** `feat/v2-fyp-engine` (`main` locked at `v1.0.0`)
-**Stack:** React 19 + TypeScript + Vite 8 + Tailwind v4 + Recharts + jsPDF + Vitest + Vercel
+**Repository:** `https://github.com/Sdave49/pitchform`
+**Branch:** `main` (tagged `v3.0.0`)
+**Stack:** React 19 + TypeScript + Vite 8 + Tailwind v4 + Recharts + jsPDF + MediaPipe Tasks Vision + Vitest + IndexedDB
 
-## Completed v2.0 Engine Core (Batches 7A - 7C)
-- **Signal Processing (`butterworth.ts`, `smoothing.ts`):** Zero-phase 4th-order Butterworth (`filtfilt` + Winter 2009 dual-pass cutoff correction + odd reflection), visibility-gated One Euro hold, automated Raw vs. 1E vs. Butterworth ablation.
-- **3D Tracking (`poseTracker.ts`):** Retains 33 metric `worldLandmarks`, GPU->CPU hot failover after 5 inference faults, clean `resetForNewClip()`.
-- **Clinical Biomechanics (`metrics.ts`, `repDetector.ts`, `drills.ts`, `analyzeSession.ts`):** 3D camera-yaw gate (`>15 deg` off-axis flag), scale-invariant frontal depth (`legSpanY / shoulderWidth`), IC onset walk-back, 0-40 ms early valgus burst, peak valgus angular velocity (`deg/s`), Trendelenburg pelvic drop, signed ipsilateral/contralateral trunk lean, pelvis-to-plant-foot cut offset, 6 protocols (adds DVJ Modified LESS & Sprint Deceleration).
-- **FYP Validation & Exports (`validationStats.ts`, `reportExport.ts`):** Stratified per-metric `ICC(2,1)` with pooled-range inflation detector, `SEM`, `MDC95`, proportional bias slope, 11-column per-frame CSV, FNV-1a reproducibility manifest, upgraded clinical PDF.
+## Completed Milestones
+- **v1.0.0 (`4e8b5fc`):** Open-source 2D football biomechanics MVP.
+- **v2.0 Studio & FYP Core (`f3ec7b4`, `7ad0d40`):** Zero-phase 4th-order Butterworth (`filtfilt` + Winter 2009), visibility-gated One Euro, 3D yaw alignment gate, IC + `0-40 ms` valgus burst, Modified LESS checklist, 0-drop slow-mo extractor, matte-obsidian studio UI, bidirectional Video <-> Chart sync, stratified `ICC(2,1)` / `SEM` / `MDC95` validation lab.
+- **v3.0.0 Zero-Setup Dual-Phone 3D (`965b243`, `eb5c553`, `71f3e2f` + Vault):**
+  - Pure TS 3x3 SVD, 3-tier spatiotemporal sync (Audio FFT -> Vertical Hip Motion -> Epipolar Sub-Frame Refiner), `HumanCalib` 3D Procrustes + 7-DOF focal-length Bundle Adjustment (handles arbitrary phone heights, tilts, delays, and EIS focal cropping with zero tape/boards), SVD DLT triangulation, rigid bone-length 3D IK, ISB Grood-Suntay 3D knee angles, de Leva vGRF, interactive 3D orbit viewport, OpenSim `.trc`/`.mot` export, and IndexedDB Session Vault.
 
-## Next Batches
-- **Batch 8:** Anti-AI-Slop Studio Redesign (VALD/Hudl matte obsidian) + Deterministic 0-Drop Slow-Mo Extractor + Clip Trim Handles + 3s/5s Live Countdown + Animated Reference Trial Replay + Angle Arcs/Plumb Line/Protractor + Bidirectional Video <-> Chart Sync + Per-Rep Peak Snapshots.
-- **Batch 9:** IndexedDB Athlete Vault + Trends + Dual-Clip Sync Compare + Live Audio Coach + Stratified Validation Lab UI.
-- **Batch 10:** Telemetry/Lab Drawer + Waveform-Embedded PDF + Annotated Slow-Mo Clip Export + `v2.0.0` Merge/Tag & Vercel Ship.
+## Next Recommended Field Steps (Non-Code)
+1. Deploy `main` to Vercel (`npx vercel --prod` or connect `Sdave49/pitchform` in Vercel Dashboard).
+2. Film 2 real phones ~60 deg apart on 10-15 real athlete trials + 1 hinged mechanical phantom rig to replace placeholder validation CSV with real empirical error bars.

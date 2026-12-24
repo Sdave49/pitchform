@@ -3,6 +3,7 @@ import type { ChangeEvent, MouseEvent } from 'react'
 import {
   Activity,
   AlertTriangle,
+  Bookmark,
   Box,
   CheckCircle2,
   Crosshair,
@@ -123,7 +124,11 @@ function EnvelopeStrip({ bars, color, label }: { bars: readonly number[]; color:
 
 const FPS_CHOICES = [30, 60, 120, 240] as const
 
-export function Dual3dStudio() {
+interface Dual3dStudioProps {
+  onSave3dToVault?: (session: DualPhone3dSessionResult) => Promise<void> | void
+}
+
+export function Dual3dStudio({ onSave3dToVault }: Dual3dStudioProps) {
   const inputARef = useRef<HTMLInputElement | null>(null)
   const inputBRef = useRef<HTMLInputElement | null>(null)
   const videoARef = useRef<HTMLVideoElement | null>(null)
@@ -167,6 +172,7 @@ export function Dual3dStudio() {
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
 
   const [session, setSession] = useState<DualPhone3dSessionResult | null>(null)
+  const [vaultSaved3d, setVaultSaved3d] = useState<boolean>(false)
   const [sessionUpAxis, setSessionUpAxis] = useState<'y' | 'z'>('y')
   const [frameIdx, setFrameIdx] = useState<number>(0)
   const [isPlaying, setIsPlaying] = useState<boolean>(false)
@@ -176,6 +182,10 @@ export function Dual3dStudio() {
   useEffect(() => {
     frameIdxRef.current = frameIdx
   }, [frameIdx])
+
+  useEffect(() => {
+    setVaultSaved3d(false)
+  }, [session])
 
   useEffect(() => {
     return () => {
@@ -1064,6 +1074,23 @@ export function Dual3dStudio() {
             </div>
 
             <div className="flex flex-wrap items-center gap-1.5">
+              {onSave3dToVault && (
+                <button
+                  type="button"
+                  disabled={vaultSaved3d}
+                  onClick={() => {
+                    void Promise.resolve(onSave3dToVault(session)).then(() => setVaultSaved3d(true))
+                  }}
+                  className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 font-mono text-[11px] transition ${
+                    vaultSaved3d
+                      ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-300'
+                      : 'border-hairline-strong bg-surface-raised text-zinc-100 hover:border-emerald-400'
+                  }`}
+                >
+                  <Bookmark className="h-3.5 w-3.5" />
+                  {vaultSaved3d ? 'Saved' : 'Save to Vault'}
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => downloadOpenSimTrc(session)}

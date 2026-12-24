@@ -1,7 +1,8 @@
-import { useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
   BarChart3,
+  Bookmark,
   CheckCircle2,
   FileJson,
   FileSpreadsheet,
@@ -45,6 +46,7 @@ interface ReportViewProps {
   isDemo?: boolean
   demoLabel?: string
   onSeekToTime?: (timeSec: number) => void
+  onSaveToVault?: () => Promise<void> | void
 }
 
 interface CustomTooltipProps {
@@ -186,11 +188,16 @@ export function ReportView({
   isDemo,
   demoLabel,
   onSeekToTime,
+  onSaveToVault,
 }: ReportViewProps) {
   const [pdfBusy, setPdfBusy] = useState(false)
+  const [vaultSaved, setVaultSaved] = useState(false)
   const [showRawOverlay, setShowRawOverlay] = useState(false)
   const waveformBoxRef = useRef<HTMLDivElement | null>(null)
   const { report, series } = analysis
+  useEffect(() => {
+    setVaultSaved(false)
+  }, [report.createdAtIso, report.drill])
   const drillConfig = getDrillConfig(report.drill)
 
   const chartSeries = useMemo(() => downsampleSeries(series, 360), [series])
@@ -280,6 +287,23 @@ export function ReportView({
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
+          {onSaveToVault && (
+            <button
+              type="button"
+              disabled={vaultSaved}
+              onClick={() => {
+                void Promise.resolve(onSaveToVault()).then(() => setVaultSaved(true))
+              }}
+              className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 font-mono text-[11px] transition ${
+                vaultSaved
+                  ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-300'
+                  : 'border-hairline-strong bg-surface-raised text-zinc-100 hover:border-emerald-400'
+              }`}
+            >
+              <Bookmark className="h-3.5 w-3.5" />
+              {vaultSaved ? 'Saved' : 'Save to Vault'}
+            </button>
+          )}
           <button
             type="button"
             onClick={() => void handlePdfDownload()}

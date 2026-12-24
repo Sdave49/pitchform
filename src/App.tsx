@@ -1,5 +1,5 @@
-import { Suspense, lazy, useCallback, useMemo, useState } from 'react'
-import { Activity, Box, FlaskConical, PlayCircle } from 'lucide-react'
+import { Suspense, lazy, useCallback, useEffect, useMemo, useState } from 'react'
+import { Activity, Box, Database, FlaskConical, PlayCircle } from 'lucide-react'
 import { CaptureStage } from './components/CaptureStage'
 import type { ExternalSeekRequest } from './components/CaptureStage'
 import { analyzeSession } from './engine/analyzeSession'
@@ -7,6 +7,13 @@ import type { RawCaptureSession } from './engine/captureUtils'
 import { DEMO_PRESETS, buildDemoCapture } from './engine/demoSessions'
 import type { DemoPresetId } from './engine/demoSessions'
 import { DRILLS, getDrillConfig } from './engine/drills'
+import type { DualPhone3dSessionResult } from './engine/opensimExport'
+import {
+  create2dVaultEntry,
+  create3dVaultEntry,
+  listVaultEntries,
+  saveVaultEntry,
+} from './engine/sessionVault'
 import type { CameraPlane, CaptureMode, DrillId, FilterMethod } from './types/report'
 
 const ReportView = lazy(() =>
@@ -15,11 +22,14 @@ const ReportView = lazy(() =>
 const Dual3dStudio = lazy(() =>
   import('./components/Dual3dStudio').then((m) => ({ default: m.Dual3dStudio })),
 )
+const SessionVaultView = lazy(() =>
+  import('./components/SessionVaultView').then((m) => ({ default: m.SessionVaultView })),
+)
 const ValidationView = lazy(() =>
   import('./components/ValidationView').then((m) => ({ default: m.ValidationView })),
 )
 
-type AppTab = 'analyzer' | 'stereo3d' | 'validation'
+type AppTab = 'analyzer' | 'stereo3d' | 'vault' | 'validation'
 
 const FILTER_OPTIONS: ReadonlyArray<{ id: FilterMethod; label: string }> = [
   { id: 'butterworth_zero_phase', label: 'Butterworth 0-Phase' },
@@ -39,8 +49,19 @@ export function App() {
   const [referenceCapture, setReferenceCapture] = useState<RawCaptureSession | null>(null)
   const [playbackTimeSec, setPlaybackTimeSec] = useState<number | null>(null)
   const [externalSeek, setExternalSeek] = useState<ExternalSeekRequest | null>(null)
+  const [vaultCount, setVaultCount] = useState<number>(0)
 
   const activeDrill = getDrillConfig(selectedDrillId)
+
+  const refreshVaultCount = useCallback(() => {
+    void listVaultEntries()
+      .then((rows) => setVaultCount(rows.length))
+      .catch(() => setVaultCount(0))
+  }, [])
+
+  useEffect(() => {
+    refreshVaultCount()
+  }, [refreshVaultCount])
 
   const handleSelectDrill = (drillId: DrillId) => {
     const next = getDrillConfig(drillId)
@@ -90,6 +111,22 @@ export function App() {
     })
   }, [latestCapture, selectedDrillId, cameraPlane, horizonTiltDeg, filterMethod])
 
+  const handleSave2dToVault = useCallback(async () => {
+    if (!analysis) return
+    const entry = create2dVaultEntry(analysis.report, latestCapture?.demoLabel)
+    await saveVaultEntry(entry)
+    refreshVaultCount()
+  }, [analysis, latestCapture?.demoLabel, refreshVaultCount])
+
+  const handleSave3dToVault = useCallback(
+    async (session3d: DualPhone3dSessionResult) => {
+      const entry = create3dVaultEntry(session3d)
+      await saveVaultEntry(entry)
+      refreshVaultCount()
+    },
+    [refreshVaultCount],
+  )
+
   return (
     <div className="min-h-screen bg-obsidian text-zinc-100">
       <header className="sticky top-0 z-20 border-b border-hairline bg-obsidian/95 backdrop-blur">
@@ -136,6 +173,23 @@ export function App() {
               </button>
               <button
                 type="button"
+                onClick={() => setActiveTab('vault')}
+                className={`inline-flex items-center gap-1.5 rounded px-2.5 py-1 font-medium transition ${
+                  activeTab === 'vault'
+                    ? 'bg-surface-raised text-white'
+                    : 'text-zinc-400 hover:text-zinc-100'
+                }`}
+              >
+                <Database className="h-3.5 w-3.5 text-emerald-400" />
+                Vault
+                {vaultCount > 0 && (
+                  <span className="rounded bg-obsidian px-1.5 text-[10px] text-zinc-300">
+                    {vaultCount}
+                  </span>
+                )}
+              </button>
+              <button
+                type="button"
                 onClick={() => setActiveTab('validation')}
                 className={`inline-flex items-center gap-1.5 rounded px-2.5 py-1 font-medium transition ${
                   activeTab === 'validation'
@@ -144,7 +198,7 @@ export function App() {
                 }`}
               >
                 <FlaskConical className="h-3.5 w-3.5 text-accent-purple" />
-                Validation Lab
+                Validation
               </button>
             </nav>
 
@@ -295,6 +349,7 @@ export function App() {
                   isDemo={latestCapture?.isDemo}
                   demoLabel={latestCapture?.demoLabel}
                   onSeekToTime={handleSeekFromReport}
+                  onSaveToVault={handleSave2dToVault}
                 />
               </Suspense>
             )}
@@ -307,7 +362,17 @@ export function App() {
               </div>
             }
           >
-            <Dual3dStudio />
+            <Dual3dStudio onSave3dToVault={handleSave3dToVault} />
+          </Suspense>
+        ) : activeTab === 'vault' ? (
+          <Suspense
+            fallback={
+              <div className="rounded-lg border border-hairline bg-surface p-6 text-center font-mono text-xs text-zinc-500">
+                LOADING ATHLETE SESSION VAULT...
+              </div>
+            }
+          >
+            <SessionVaultView onVaultChanged={setVaultCount} />
           </Suspense>
         ) : (
           <Suspense
@@ -322,7 +387,7 @@ export function App() {
         )}
 
         <footer className="border-t border-hairline pt-3 pb-4 text-center font-mono text-[10px] text-zinc-600">
-          PITCHFORM v3.0 // MOVEMENT-QUALITY &amp; 3D KINEMATICS SCREENING TOOL (NOT A MEDICAL DIAGNOSTIC) // 100% LOCAL EXECUTION
+          PITCHFORM v3.0.0 // MOVEMENT-QUALITY &amp; 3D KINEMATICS SCREENING TOOL (NOT A MEDICAL DIAGNOSTIC) // 100% LOCAL EXECUTION
         </footer>
       </main>
     </div>
