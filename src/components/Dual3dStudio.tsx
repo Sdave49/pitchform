@@ -31,6 +31,11 @@ import {
 import { Viewport3D } from './Viewport3D'
 import { decodeMediaFileToMonoPcm, estimateAudioSyncOffset } from '../engine/audioSync'
 import type { AudioSyncResult } from '../engine/audioSync'
+import {
+  autoCalibrateStereoFromPoses,
+  estimateMotionSyncOffset,
+} from '../engine/autoStereoCalibration'
+import type { AutoStereoCalibrationResult } from '../engine/autoStereoCalibration'
 import { isSupportedVideoFile } from '../engine/captureUtils'
 import { extractClipDeterministic, seekVideoDeterministic } from '../engine/clipExtractor'
 import { DRILLS } from '../engine/drills'
@@ -54,6 +59,8 @@ import {
 } from '../engine/stereoCalibration'
 import type { Point2D, StereoRigCalibration } from '../engine/stereoCalibration'
 import type { DrillId } from '../types/report'
+
+type CalibrationWorkflow = 'auto_zero_setup' | 'precision_target'
 
 interface Chart3dTooltipProps {
   active?: boolean
@@ -97,7 +104,7 @@ function EnvelopeStrip({ bars, color, label }: { bars: readonly number[]; color:
   return (
     <div className="space-y-1">
       <div className="font-mono text-[10px] text-zinc-500">{label}</div>
-      <div className="flex h-8 items-end gap-px rounded border border-hairline bg-obsidian px-1 py-0.5">
+      <div className="flex h-7 items-end gap-px rounded border border-hairline bg-obsidian px-1 py-0.5">
         {bars.length === 0 ? (
           <span className="m-auto font-mono text-[9px] text-zinc-600">NO AUDIO ENVELOPE</span>
         ) : (
@@ -127,7 +134,9 @@ export function Dual3dStudio() {
   const abortRef = useRef<AbortController | null>(null)
   const rafRef = useRef<number | null>(null)
 
+  const [workflow, setWorkflow] = useState<CalibrationWorkflow>('auto_zero_setup')
   const [drillId, setDrillId] = useState<DrillId>('sidestep_cut')
+  const [athleteHeightCm, setAthleteHeightCm] = useState<number>(175)
   const [bodyMassKg, setBodyMassKg] = useState<number>(70)
 
   const [fileA, setFileA] = useState<File | null>(null)
@@ -140,6 +149,7 @@ export function Dual3dStudio() {
   const [dimsB, setDimsB] = useState<{ w: number; h: number }>({ w: 1280, h: 720 })
 
   const [audioSync, setAudioSync] = useState<AudioSyncResult | null>(null)
+  const [syncSourceNote, setSyncSourceNote] = useState<string>('')
   const [syncBusy, setSyncBusy] = useState<boolean>(false)
   const [offsetSec, setOffsetSec] = useState<number>(0)
 
@@ -149,6 +159,7 @@ export function Dual3dStudio() {
   const [clicksA, setClicksA] = useState<Point2D[]>([])
   const [clicksB, setClicksB] = useState<Point2D[]>([])
   const [rig, setRig] = useState<StereoRigCalibration | null>(null)
+  const [autoCalStats, setAutoCalStats] = useState<AutoStereoCalibrationResult | null>(null)
 
   const [extractBusy, setExtractBusy] = useState<boolean>(false)
   const [extractPct, setExtractPct] = useState<number>(0)
@@ -183,6 +194,7 @@ export function Dual3dStudio() {
       return
     }
     setErrorMsg(null)
+    setAutoCalStats(null)
     const url = URL.createObjectURL(file)
     if (cam === 'A') {
       if (urlARef.current) URL.revokeObjectURL(urlARef.current)
@@ -213,8 +225,8 @@ export function Dual3dStudio() {
     if (file) loadCameraFile(cam, file)
   }
 
-  const handleAutoAudioSync = async () => {
-    if (!fileA || !fileB) return
+  const handleAutoAudioSync = async (): Promise<AudioSyncResult | null> => {
+    if (!fileA || !fileB) return null
     setSyncBusy(true)
     setErrorMsg(null)
     try {
@@ -224,19 +236,21 @@ export function Dual3dStudio() {
       ])
       const res = estimateAudioSyncOffset(decA.pcm, decA.sampleRate, decB.pcm, decB.sampleRate)
       setAudioSync(res)
-      setOffsetSec(res.offsetSec)
-    } catch (err) {
-      setErrorMsg(
-        err instanceof Error
-          ? `Audio decode failed (${err.message}). Align offset manually using the +/- buttons.`
-          : 'Audio sync unavailable for this codec.',
-      )
+      if (res.confidence !== 'failed') {
+        setOffsetSec(res.offsetSec)
+        setSyncSourceNote(res.note)
+      }
+      return res
+    } catch {
+      setSyncSourceNote('Audio decode skipped; falling back to motion + epipolar sync.')
+      return null
     } finally {
       setSyncBusy(false)
     }
   }
 
   const handleVideoCornerClick = (cam: 'A' | 'B') => (e: MouseEvent<HTMLDivElement>) => {
+    if (workflow !== 'precision_target') return
     const rect = e.currentTarget.getBoundingClientRect()
     if (rect.width <= 0 || rect.height <= 0) return
     const pt: Point2D = {
@@ -251,7 +265,7 @@ export function Dual3dStudio() {
     setRig(null)
   }
 
-  const handleCalibrateRig = () => {
+  const handleCalibratePrecisionTarget = () => {
     setErrorMsg(null)
     const corrA = buildPlanarCorrespondences(
       clicksA,
@@ -282,16 +296,18 @@ export function Dual3dStudio() {
       correspondencesB: corrB,
     })
     if (!calibrated) {
-      setErrorMsg('Stereo calibration failed to converge. Re-click the 4 corners in exact TL -> TR -> BR -> BL order.')
+      setErrorMsg('Stereo calibration failed to converge. Re-click corners in TL -> TR -> BR -> BL order.')
       return
     }
     setRig(calibrated)
+    setAutoCalStats(null)
   }
 
   const handleRunDual3d = async () => {
     const vidA = videoARef.current
     const vidB = videoBRef.current
-    if (!vidA || !vidB || !fileA || !fileB || !rig) return
+    if (!vidA || !vidB || !fileA || !fileB) return
+    if (workflow === 'precision_target' && !rig) return
 
     if (extractBusy) {
       abortRef.current?.abort()
@@ -307,13 +323,29 @@ export function Dual3dStudio() {
     abortRef.current = controller
 
     try {
+      // Tier 1 Sync: Automatic Audio FFT cross-correlation
+      let resolvedOffsetSec = offsetSec
+      let audioLocked = false
+      if (workflow === 'auto_zero_setup') {
+        setExtractPct(4)
+        setExtractMsg('Tier 1: Checking acoustic FFT sync across Phone A & B...')
+        const aRes = await handleAutoAudioSync()
+        if (controller.signal.aborted) return
+        if (aRes && aRes.confidence === 'locked') {
+          resolvedOffsetSec = aRes.offsetSec
+          audioLocked = true
+        }
+      }
+
+      // Deterministic 0-drop pose extraction on both phones
+      setExtractPct(8)
       setExtractMsg('Loading MediaPipe HEAVY pose detector...')
       const tracker = trackerRef.current ?? new PitchFormPoseTracker()
       trackerRef.current = tracker
       await tracker.init('heavy')
       if (controller.signal.aborted) return
 
-      setExtractMsg('Extracting Cam A (0-drop)...')
+      setExtractMsg('Extracting Phone A (0-drop)...')
       const resA = await extractClipDeterministic({
         video: vidA,
         tracker,
@@ -322,13 +354,13 @@ export function Dual3dStudio() {
         trimEndSec: vidA.duration,
         signal: controller.signal,
         onProgress: (p) => {
-          setExtractPct(Math.round(p.progressPct * 0.45))
-          setExtractMsg(`Cam A: ${p.currentIndex}/${p.totalFrames} frames (${p.meanInferenceMs.toFixed(0)} ms/f)`)
+          setExtractPct(10 + Math.round(p.progressPct * 0.38))
+          setExtractMsg(`Phone A: ${p.currentIndex}/${p.totalFrames} frames (${p.meanInferenceMs.toFixed(0)} ms/f)`)
         },
       })
       if (resA.aborted) return
 
-      setExtractMsg('Extracting Cam B (0-drop)...')
+      setExtractMsg('Extracting Phone B (0-drop)...')
       const resB = await extractClipDeterministic({
         video: vidB,
         tracker,
@@ -337,29 +369,76 @@ export function Dual3dStudio() {
         trimEndSec: vidB.duration,
         signal: controller.signal,
         onProgress: (p) => {
-          setExtractPct(45 + Math.round(p.progressPct * 0.45))
-          setExtractMsg(`Cam B: ${p.currentIndex}/${p.totalFrames} frames (${p.meanInferenceMs.toFixed(0)} ms/f)`)
+          setExtractPct(48 + Math.round(p.progressPct * 0.38))
+          setExtractMsg(`Phone B: ${p.currentIndex}/${p.totalFrames} frames (${p.meanInferenceMs.toFixed(0)} ms/f)`)
         },
       })
       if (resB.aborted) return
 
-      if (resA.frames.length < 4 || resB.frames.length < 4) {
-        setErrorMsg('Insufficient pose detections across Cam A / Cam B. Ensure athlete stays visible in both clips.')
+      if (resA.frames.length < 6 || resB.frames.length < 6) {
+        setErrorMsg('Insufficient pose detections across Phone A / B. Keep full body framed in both angles.')
         return
       }
 
-      setExtractPct(95)
+      // Tier 2 Sync Fallback: Vertical hip-velocity cross-correlation if audio wasn't locked
+      if (workflow === 'auto_zero_setup' && !audioLocked) {
+        setExtractPct(88)
+        setExtractMsg('Tier 2: Syncing start delay via vertical hip-motion cross-correlation...')
+        const motionRes = estimateMotionSyncOffset(resA.frames, resB.frames)
+        if (motionRes.confidence !== 'failed') {
+          resolvedOffsetSec = motionRes.offsetSec
+          setOffsetSec(motionRes.offsetSec)
+          setSyncSourceNote(motionRes.note)
+        }
+      }
+
+      // Stage 2: HumanCalib 3D Procrustes + 7-DOF Focal-Length BA + Tier 3 Sub-Frame Time Refiner
+      let activeRig = rig
+      let upAxis: 'y' | 'z' = orientationToUpAxis(calOrientation)
+
+      if (workflow === 'auto_zero_setup') {
+        setExtractPct(92)
+        setExtractMsg('Solving camera angles, heights, EIS focal lengths & sub-frame sync (7-DOF BA)...')
+        const intrA = createPinholeIntrinsics(dimsA.w, dimsA.h, fovA)
+        const intrB = createPinholeIntrinsics(dimsB.w, dimsB.h, fovB)
+        const autoRes = autoCalibrateStereoFromPoses(resA.frames, resB.frames, intrA, intrB, {
+          offsetSec: resolvedOffsetSec,
+          athleteHeightM: athleteHeightCm / 100,
+          refineTimeOffset: !audioLocked,
+          refineFocalLength: true,
+        })
+        if (!autoRes) {
+          setErrorMsg(
+            'Auto-calibration could not converge. Keep both phones stationary (~45-90 deg apart) with full body visible.',
+          )
+          return
+        }
+        activeRig = autoRes.rig
+        resolvedOffsetSec = autoRes.refinedOffsetSec
+        setOffsetSec(autoRes.refinedOffsetSec)
+        setRig(autoRes.rig)
+        setAutoCalStats(autoRes)
+        if (!audioLocked && Math.abs(autoRes.offsetAdjustmentMs) >= 1) {
+          setSyncSourceNote(
+            `Motion + Epipolar sub-frame lock: ${autoRes.refinedOffsetSec >= 0 ? '+' : ''}${autoRes.refinedOffsetSec.toFixed(4)}s (refined ${autoRes.offsetAdjustmentMs >= 0 ? '+' : ''}${autoRes.offsetAdjustmentMs.toFixed(1)} ms).`,
+          )
+        }
+        upAxis = 'y'
+      }
+
+      if (!activeRig) return
+
+      setExtractPct(96)
       setExtractMsg('Running SVD triangulation, 3D Butterworth & Rigid Bone-Length IK...')
-      const upAxis = orientationToUpAxis(calOrientation)
       const dualResult = runDualPhone3dPipeline({
         drill: drillId,
         framesA: resA.frames,
         framesB: resB.frames,
-        rig,
-        offsetSec,
+        rig: activeRig,
+        offsetSec: resolvedOffsetSec,
         bodyMassKg,
         upAxis,
-        label: `Dual-Phone 3D: ${fileA.name} + ${fileB.name}`,
+        label: `Dual-Phone 3D (${workflow === 'auto_zero_setup' ? 'Procrustes + 7-DOF BA' : 'Target-Calibrated'}): ${fileA.name} + ${fileB.name}`,
       })
 
       setSession(dualResult)
@@ -368,7 +447,7 @@ export function Dual3dStudio() {
       setExtractPct(100)
       setExtractMsg('3D reconstruction complete.')
     } catch (err) {
-      setErrorMsg(err instanceof Error ? `3D extraction error: ${err.message}` : '3D pipeline failed.')
+      setErrorMsg(err instanceof Error ? `3D pipeline error: ${err.message}` : '3D pipeline failed.')
     } finally {
       setExtractBusy(false)
       abortRef.current = null
@@ -382,6 +461,7 @@ export function Dual3dStudio() {
     setSession(refSession)
     setSessionUpAxis('y')
     setRig(refSession.rig)
+    setAutoCalStats(null)
     setOffsetSec(refSession.offsetSec)
     setFrameIdx(0)
   }
@@ -480,32 +560,33 @@ export function Dual3dStudio() {
     setTimeout(() => URL.revokeObjectURL(url), 1000)
   }
 
+  const canLaunch =
+    Boolean(fileA && fileB) && (workflow === 'auto_zero_setup' || Boolean(rig))
+
   return (
     <div className="space-y-4">
-      {/* Studio Header Bar */}
       <section className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-hairline bg-surface p-4">
         <div className="space-y-1">
           <div className="flex items-center gap-2 font-mono text-[10px] font-semibold uppercase tracking-widest text-accent-orange">
             <Box className="h-3.5 w-3.5" />
-            DUAL-PHONE 3D STEREO STUDIO // SVD TRIANGULATION + RIGID BONE IK + ISB GROOD-SUNTAY
+            DUAL-PHONE 3D STUDIO // PROCRUSTES + 7-DOF FOCAL BUNDLE ADJUSTMENT + 3-TIER SYNC
           </div>
           <p className="max-w-2xl text-xs text-zinc-400">
-            Film simultaneously from two phones angled 60&deg;-90&deg; apart, clap once for sub-2 ms
-            FFT audio sync, click 4 corners on a shared floor square/board, and reconstruct metric 3D
-            kinematics directly in-browser.
+            Prop two phones stationary ~45&deg;-90&deg; apart at any height or tilt, hit record on
+            both, and upload. PitchForm auto-syncs delay (Audio FFT + Motion + Epipolar refiner),
+            solves camera poses &amp; EIS lens crop with zero tape/boards, and checks the 15 mrad
+            quality gate.
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={handleLoadReference3d}
-            className="inline-flex items-center gap-1.5 rounded-md bg-accent-orange px-3 py-1.5 text-xs font-semibold text-zinc-950 transition hover:bg-[#ff703d]"
-          >
-            <PlayCircle className="h-3.5 w-3.5" />
-            Load 3D Reference Cut (70&deg; Rig)
-          </button>
-        </div>
+        <button
+          type="button"
+          onClick={handleLoadReference3d}
+          className="inline-flex items-center gap-1.5 rounded-md border border-hairline-strong bg-surface-raised px-3 py-1.5 font-mono text-[11px] font-semibold text-zinc-100 transition hover:border-accent-orange"
+        >
+          <PlayCircle className="h-3.5 w-3.5 text-accent-orange" />
+          Load 3D Reference Cut
+        </button>
       </section>
 
       {errorMsg && (
@@ -515,12 +596,33 @@ export function Dual3dStudio() {
         </div>
       )}
 
-      {/* Dual-Phone Upload & 4-Point Calibration Deck */}
       <section className="space-y-3 rounded-lg border border-hairline bg-surface p-4">
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-hairline pb-3">
-          <div className="font-mono text-[11px] font-semibold uppercase tracking-wider text-zinc-200">
-            STEP 1-3: UPLOAD BOTH PHONES, SYNC AUDIO CLAP &amp; CLICK 4 CALIBRATION CORNERS
+          <div className="inline-flex rounded-md border border-hairline bg-obsidian p-0.5 font-mono text-[10px]">
+            <button
+              type="button"
+              onClick={() => setWorkflow('auto_zero_setup')}
+              className={`rounded px-2.5 py-1 font-semibold transition ${
+                workflow === 'auto_zero_setup'
+                  ? 'bg-accent-orange text-zinc-950'
+                  : 'text-zinc-400 hover:text-zinc-100'
+              }`}
+            >
+              ZERO-SETUP AUTO-CALIBRATE
+            </button>
+            <button
+              type="button"
+              onClick={() => setWorkflow('precision_target')}
+              className={`rounded px-2.5 py-1 font-semibold transition ${
+                workflow === 'precision_target'
+                  ? 'bg-surface-raised text-white'
+                  : 'text-zinc-400 hover:text-zinc-100'
+              }`}
+            >
+              PRECISION TARGET (LAB / PHANTOM)
+            </button>
           </div>
+
           <div className="flex flex-wrap items-center gap-2 font-mono text-[10px] text-zinc-400">
             <label className="flex items-center gap-1">
               DRILL
@@ -537,6 +639,17 @@ export function Dual3dStudio() {
               </select>
             </label>
             <label className="flex items-center gap-1">
+              HEIGHT (CM)
+              <input
+                type="number"
+                min={120}
+                max={220}
+                value={athleteHeightCm}
+                onChange={(e) => setAthleteHeightCm(Math.max(120, Number(e.target.value) || 175))}
+                className="w-16 rounded border border-hairline bg-obsidian px-2 py-1 text-[11px] text-zinc-100"
+              />
+            </label>
+            <label className="flex items-center gap-1">
               MASS (KG)
               <input
                 type="number"
@@ -544,13 +657,12 @@ export function Dual3dStudio() {
                 max={150}
                 value={bodyMassKg}
                 onChange={(e) => setBodyMassKg(Math.max(30, Number(e.target.value) || 70))}
-                className="w-16 rounded border border-hairline bg-obsidian px-2 py-1 text-[11px] text-zinc-100"
+                className="w-14 rounded border border-hairline bg-obsidian px-2 py-1 text-[11px] text-zinc-100"
               />
             </label>
           </div>
         </div>
 
-        {/* Cam A & Cam B Side-by-Side Frames */}
         <div className="grid gap-3 lg:grid-cols-2">
           {(['A', 'B'] as const).map((cam) => {
             const isA = cam === 'A'
@@ -566,7 +678,7 @@ export function Dual3dStudio() {
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2 font-mono text-[11px] font-semibold">
                     <span className={accent}>PHONE {cam}</span>
-                    <span className="max-w-[180px] truncate text-zinc-400">
+                    <span className="max-w-[175px] truncate text-zinc-400">
                       {file ? file.name : 'No clip loaded'}
                     </span>
                   </div>
@@ -582,28 +694,23 @@ export function Dual3dStudio() {
                         </option>
                       ))}
                     </select>
-                    <label className="flex items-center gap-1 text-zinc-500">
-                      FOV
-                      <input
-                        type="number"
-                        min={45}
-                        max={95}
-                        value={fov}
-                        onChange={(e) =>
-                          isA
-                            ? setFovA(Number(e.target.value) || 66)
-                            : setFovB(Number(e.target.value) || 66)
-                        }
-                        className="w-11 rounded border border-hairline bg-surface px-1 py-0.5 text-zinc-200"
-                      />
-                    </label>
+                    <select
+                      value={fov}
+                      title="Phone Lens FOV (auto-refined for EIS)"
+                      onChange={(e) => (isA ? setFovA(Number(e.target.value)) : setFovB(Number(e.target.value)))}
+                      className="rounded border border-hairline bg-surface px-1.5 py-0.5 text-zinc-300"
+                    >
+                      <option value={66}>1x Lens (66&deg;)</option>
+                      <option value={105}>0.5x Ultra (105&deg;)</option>
+                      <option value={45}>2x Tele (45&deg;)</option>
+                    </select>
                     <button
                       type="button"
                       onClick={() => (isA ? inputARef.current?.click() : inputBRef.current?.click())}
                       className="inline-flex items-center gap-1 rounded border border-hairline-strong bg-surface-raised px-2 py-1 text-zinc-100 hover:border-zinc-400"
                     >
                       <Upload className="h-3 w-3" />
-                      Load
+                      Upload
                     </button>
                     <input
                       ref={isA ? inputARef : inputBRef}
@@ -615,11 +722,10 @@ export function Dual3dStudio() {
                   </div>
                 </div>
 
-                {/* Clickable Video Frame for 4-Point Planar Calibration */}
                 <div
                   onClick={file ? handleVideoCornerClick(cam) : undefined}
                   className={`relative aspect-video w-full overflow-hidden rounded border border-hairline bg-black ${
-                    file ? 'cursor-crosshair' : ''
+                    file && workflow === 'precision_target' ? 'cursor-crosshair' : ''
                   }`}
                 >
                   <video
@@ -637,8 +743,7 @@ export function Dual3dStudio() {
                     className="h-full w-full object-contain"
                   />
 
-                  {/* SVG Calibration Quad Overlay */}
-                  {clicks.length > 0 && (
+                  {workflow === 'precision_target' && clicks.length > 0 && (
                     <svg
                       viewBox="0 0 100 100"
                       preserveAspectRatio="none"
@@ -675,229 +780,277 @@ export function Dual3dStudio() {
                   {!file && (
                     <div className="absolute inset-0 flex flex-col items-center justify-center gap-1 text-center font-mono text-[10px] text-zinc-500">
                       <span>PHONE {cam} ANGLE</span>
-                      <span>UPLOAD SIMULTANEOUS CLIP ({isA ? '+45 DEG FRONT-LEFT' : '-45 DEG FRONT-RIGHT'})</span>
+                      <span>STATIONARY, ANY HEIGHT/TILT ({isA ? 'FRONT-LEFT' : 'FRONT-RIGHT'})</span>
                     </div>
                   )}
                 </div>
 
-                {/* Calibration Corner Progress & Clear */}
-                <div className="flex items-center justify-between font-mono text-[10px] text-zinc-400">
-                  <span>
-                    CORNERS ({clicks.length}/4):{' '}
-                    {clicks.length < 4
-                      ? `CLICK ${CALIBRATION_CORNER_LABELS[clicks.length]}`
-                      : 'READY'}
-                  </span>
-                  {clicks.length > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        if (isA) setClicksA([])
-                        else setClicksB([])
-                        setRig(null)
-                      }}
-                      className="inline-flex items-center gap-1 text-zinc-500 hover:text-zinc-200"
-                    >
-                      <Trash2 className="h-3 w-3" /> Clear
-                    </button>
-                  )}
-                </div>
+                {workflow === 'precision_target' && (
+                  <div className="flex items-center justify-between font-mono text-[10px] text-zinc-400">
+                    <span>
+                      CORNERS ({clicks.length}/4):{' '}
+                      {clicks.length < 4 ? `CLICK ${CALIBRATION_CORNER_LABELS[clicks.length]}` : 'READY'}
+                    </span>
+                    {clicks.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (isA) setClicksA([])
+                          else setClicksB([])
+                          setRig(null)
+                        }}
+                        className="inline-flex items-center gap-1 text-zinc-500 hover:text-zinc-200"
+                      >
+                        <Trash2 className="h-3 w-3" /> Clear
+                      </button>
+                    )}
+                  </div>
+                )}
               </div>
             )
           })}
         </div>
 
-        {/* Audio Sync + Stereo Calibration + Run Controls */}
-        <div className="grid gap-3 lg:grid-cols-3">
-          {/* Audio Sync Box */}
-          <div className="space-y-2 rounded-md border border-hairline bg-obsidian p-3">
-            <div className="flex items-center justify-between">
-              <span className="inline-flex items-center gap-1.5 font-mono text-[10px] font-semibold uppercase tracking-wider text-zinc-300">
-                <Volume2 className="h-3.5 w-3.5 text-accent-orange" />
-                AUDIO CLAP SYNC
-              </span>
-              <button
-                type="button"
-                disabled={!fileA || !fileB || syncBusy}
-                onClick={() => void handleAutoAudioSync()}
-                className="rounded border border-hairline-strong bg-surface-raised px-2 py-1 font-mono text-[10px] text-zinc-100 hover:border-accent-orange disabled:opacity-40"
-              >
-                {syncBusy ? 'Syncing...' : 'Auto FFT Sync'}
-              </button>
-            </div>
-
-            <div className="flex items-center gap-1.5 font-mono text-[11px]">
-              <button
-                type="button"
-                onClick={() => setOffsetSec((v) => Math.round((v - 0.05) * 10000) / 10000)}
-                className="rounded border border-hairline bg-surface px-1.5 py-1 text-[10px] text-zinc-300 hover:border-hairline-strong"
-              >
-                -50ms
-              </button>
-              <button
-                type="button"
-                onClick={() => setOffsetSec((v) => Math.round((v - 0.005) * 10000) / 10000)}
-                className="rounded border border-hairline bg-surface px-1.5 py-1 text-[10px] text-zinc-300 hover:border-hairline-strong"
-              >
-                -5ms
-              </button>
-              <input
-                type="number"
-                step={0.005}
-                value={offsetSec}
-                onChange={(e) => setOffsetSec(Number(e.target.value) || 0)}
-                className="w-full rounded border border-hairline bg-surface px-2 py-1 text-center tabular-nums text-zinc-100"
-              />
-              <button
-                type="button"
-                onClick={() => setOffsetSec((v) => Math.round((v + 0.005) * 10000) / 10000)}
-                className="rounded border border-hairline bg-surface px-1.5 py-1 text-[10px] text-zinc-300 hover:border-hairline-strong"
-              >
-                +5ms
-              </button>
-              <button
-                type="button"
-                onClick={() => setOffsetSec((v) => Math.round((v + 0.05) * 10000) / 10000)}
-                className="rounded border border-hairline bg-surface px-1.5 py-1 text-[10px] text-zinc-300 hover:border-hairline-strong"
-              >
-                +50ms
-              </button>
-            </div>
-
-            {audioSync && (
-              <div className="space-y-1.5">
-                <EnvelopeStrip bars={audioSync.envelopePreviewA} color="#FF5A1F" label="CAM A ONSET" />
-                <EnvelopeStrip bars={audioSync.envelopePreviewB} color="#7C6BF0" label="CAM B ONSET" />
-                <p className="font-mono text-[10px] text-zinc-400">{audioSync.note}</p>
+        {workflow === 'auto_zero_setup' ? (
+          <div className="grid gap-3 lg:grid-cols-[minmax(0,1fr)_320px]">
+            <div className="space-y-2 rounded-md border border-hairline bg-obsidian p-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 font-mono text-[10px] font-semibold uppercase tracking-wider text-zinc-300">
+                  <Volume2 className="h-3.5 w-3.5 text-accent-orange" />
+                  3-TIER SYNC &amp; SELF-CALIBRATION TELEMETRY
+                </span>
+                <div className="flex items-center gap-1.5 font-mono text-[10px]">
+                  <span className="text-zinc-500">OFFSET (s)</span>
+                  <input
+                    type="number"
+                    step={0.01}
+                    value={offsetSec}
+                    onChange={(e) => setOffsetSec(Number(e.target.value) || 0)}
+                    className="w-20 rounded border border-hairline bg-surface px-1.5 py-0.5 text-center tabular-nums text-zinc-100"
+                  />
+                  <button
+                    type="button"
+                    disabled={!fileA || !fileB || syncBusy}
+                    onClick={() => void handleAutoAudioSync()}
+                    className="rounded border border-hairline-strong bg-surface-raised px-2 py-0.5 text-zinc-200 hover:border-accent-orange disabled:opacity-40"
+                  >
+                    {syncBusy ? '...' : 'Test Audio Sync'}
+                  </button>
+                </div>
               </div>
-            )}
-          </div>
 
-          {/* Calibration Target Config */}
-          <div className="space-y-2 rounded-md border border-hairline bg-obsidian p-3">
-            <div className="flex items-center justify-between">
-              <span className="inline-flex items-center gap-1.5 font-mono text-[10px] font-semibold uppercase tracking-wider text-zinc-300">
-                <Crosshair className="h-3.5 w-3.5 text-accent-purple" />
-                STEREO CALIBRATION
-              </span>
-              <button
-                type="button"
-                disabled={clicksA.length !== 4 || clicksB.length !== 4}
-                onClick={handleCalibrateRig}
-                className="rounded border border-hairline-strong bg-surface-raised px-2 py-1 font-mono text-[10px] text-zinc-100 hover:border-accent-purple disabled:opacity-40"
-              >
-                Solve Rig [R|t]
-              </button>
-            </div>
-
-            <div className="grid grid-cols-3 gap-1.5 font-mono text-[10px]">
-              <select
-                value={calOrientation}
-                onChange={(e) => {
-                  setCalOrientation(e.target.value as CalibrationOrientation)
-                  setRig(null)
-                }}
-                className="col-span-3 rounded border border-hairline bg-surface px-2 py-1 text-zinc-200"
-              >
-                <option value="floor_z_up">Floor Tape Square (Z-up)</option>
-                <option value="board_y_up">Upright Board / Mat (Y-up)</option>
-              </select>
-              <label className="text-zinc-500">
-                WIDTH (m)
-                <input
-                  type="number"
-                  step={0.1}
-                  min={0.1}
-                  value={targetWidthM}
-                  onChange={(e) => {
-                    setTargetWidthM(Number(e.target.value) || 1)
-                    setRig(null)
-                  }}
-                  className="mt-0.5 w-full rounded border border-hairline bg-surface px-1.5 py-1 text-zinc-100"
-                />
-              </label>
-              <label className="text-zinc-500">
-                HEIGHT (m)
-                <input
-                  type="number"
-                  step={0.1}
-                  min={0.1}
-                  value={targetHeightM}
-                  onChange={(e) => {
-                    setTargetHeightM(Number(e.target.value) || 1)
-                    setRig(null)
-                  }}
-                  className="mt-0.5 w-full rounded border border-hairline bg-surface px-1.5 py-1 text-zinc-100"
-                />
-              </label>
-              <div className="flex flex-col justify-end text-right text-zinc-400">
-                <span>{rig ? `${rig.baselineMeters.toFixed(2)}m` : '--'}</span>
-                <span>{rig ? `${rig.convergenceAngleDeg.toFixed(0)}\u00b0` : 'UNSOLVED'}</span>
-              </div>
-            </div>
-
-            {rig && (
-              <div className="flex items-start gap-1.5 font-mono text-[10px] text-zinc-300">
-                {rig.quality === 'good' ? (
-                  <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-400" />
-                ) : (
-                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-400" />
-                )}
-                <span>{rig.note}</span>
-              </div>
-            )}
-          </div>
-
-          {/* 3D Extraction Launch Box */}
-          <div className="flex flex-col justify-between space-y-2 rounded-md border border-hairline bg-obsidian p-3">
-            <div className="space-y-1">
-              <div className="inline-flex items-center gap-1.5 font-mono text-[10px] font-semibold uppercase tracking-wider text-zinc-300">
-                <Sliders className="h-3.5 w-3.5 text-emerald-400" />
-                DUAL 0-DROP 3D PIPELINE
-              </div>
-              <p className="text-[11px] leading-relaxed text-zinc-500">
-                Runs deterministic frame extraction on Cam A &amp; B, SVD triangulation, 3D
-                Butterworth, constant-bone-length IK, and Grood-Suntay 3D angles.
+              <p className="text-[11px] leading-relaxed text-zinc-400">
+                Uses 3D-skeleton Procrustes initialization (works even on stationary squats) + 7-DOF
+                Bundle Adjustment refining camera angles, heights, tilts, and EIS focal crop, scaled
+                to <span className="font-mono text-zinc-200">{athleteHeightCm} cm</span>.
               </p>
+
+              {audioSync && (
+                <div className="grid gap-2 sm:grid-cols-2">
+                  <EnvelopeStrip bars={audioSync.envelopePreviewA} color="#FF5A1F" label="PHONE A AUDIO" />
+                  <EnvelopeStrip bars={audioSync.envelopePreviewB} color="#7C6BF0" label="PHONE B AUDIO" />
+                </div>
+              )}
+
+              {(syncSourceNote || autoCalStats) && (
+                <div className="space-y-1 border-t border-hairline pt-2 font-mono text-[10px] text-zinc-300">
+                  {syncSourceNote && <div>SYNC: {syncSourceNote}</div>}
+                  {autoCalStats && (
+                    <div className="flex items-start gap-1.5">
+                      {autoCalStats.rig.quality === 'good' ? (
+                        <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                      ) : (
+                        <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-400" />
+                      )}
+                      <span>{autoCalStats.note}</span>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
 
-            {extractBusy && (
+            <div className="flex flex-col justify-between gap-2 rounded-md border border-hairline bg-obsidian p-3">
               <div className="space-y-1">
-                <div className="flex justify-between font-mono text-[10px] text-zinc-300">
-                  <span className="truncate">{extractMsg}</span>
-                  <span>{extractPct}%</span>
+                <div className="inline-flex items-center gap-1.5 font-mono text-[10px] font-semibold uppercase tracking-wider text-zinc-300">
+                  <Sliders className="h-3.5 w-3.5 text-emerald-400" />
+                  ONE-CLICK 3D PIPELINE
                 </div>
-                <div className="h-1.5 w-full overflow-hidden rounded-sm bg-surface-raised">
-                  <div className="h-full bg-accent-orange transition-all" style={{ width: `${extractPct}%` }} />
+                <p className="text-[11px] text-zinc-500">
+                  Prop both phones stationary ~45-90&deg; apart, move naturally for 2+ sec, upload
+                  both clips, and hit reconstruct.
+                </p>
+              </div>
+
+              {extractBusy && (
+                <div className="space-y-1">
+                  <div className="flex justify-between gap-2 font-mono text-[10px] text-zinc-300">
+                    <span className="truncate">{extractMsg}</span>
+                    <span>{extractPct}%</span>
+                  </div>
+                  <div className="h-1.5 w-full overflow-hidden rounded-sm bg-surface-raised">
+                    <div className="h-full bg-accent-orange transition-all" style={{ width: `${extractPct}%` }} />
+                  </div>
+                </div>
+              )}
+
+              <button
+                type="button"
+                disabled={!canLaunch}
+                onClick={() => void handleRunDual3d()}
+                className={`inline-flex w-full items-center justify-center gap-1.5 rounded-md px-3 py-2.5 text-xs font-semibold transition disabled:opacity-40 ${
+                  extractBusy
+                    ? 'border border-rose-500/60 bg-rose-500/15 text-rose-200'
+                    : 'bg-accent-orange text-zinc-950 hover:bg-[#ff703d]'
+                }`}
+              >
+                {extractBusy ? (
+                  <>
+                    <X className="h-3.5 w-3.5" /> Abort 3D Pipeline
+                  </>
+                ) : (
+                  <>
+                    <Activity className="h-3.5 w-3.5" /> Auto-Sync, Calibrate &amp; Reconstruct 3D
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="grid gap-3 lg:grid-cols-3">
+            <div className="space-y-2 rounded-md border border-hairline bg-obsidian p-3">
+              <div className="flex items-center justify-between">
+                <span className="inline-flex items-center gap-1.5 font-mono text-[10px] font-semibold uppercase tracking-wider text-zinc-300">
+                  <Volume2 className="h-3.5 w-3.5 text-accent-orange" />
+                  AUDIO CLAP SYNC
+                </span>
+                <button
+                  type="button"
+                  disabled={!fileA || !fileB || syncBusy}
+                  onClick={() => void handleAutoAudioSync()}
+                  className="rounded border border-hairline-strong bg-surface-raised px-2 py-1 font-mono text-[10px] text-zinc-100 hover:border-accent-orange disabled:opacity-40"
+                >
+                  {syncBusy ? 'Syncing...' : 'Auto FFT Sync'}
+                </button>
+              </div>
+              <div className="flex items-center gap-1.5 font-mono text-[11px]">
+                <button
+                  type="button"
+                  onClick={() => setOffsetSec((v) => Math.round((v - 0.05) * 10000) / 10000)}
+                  className="rounded border border-hairline bg-surface px-1.5 py-1 text-[10px] text-zinc-300"
+                >
+                  -50ms
+                </button>
+                <input
+                  type="number"
+                  step={0.005}
+                  value={offsetSec}
+                  onChange={(e) => setOffsetSec(Number(e.target.value) || 0)}
+                  className="w-full rounded border border-hairline bg-surface px-2 py-1 text-center tabular-nums text-zinc-100"
+                />
+                <button
+                  type="button"
+                  onClick={() => setOffsetSec((v) => Math.round((v + 0.05) * 10000) / 10000)}
+                  className="rounded border border-hairline bg-surface px-1.5 py-1 text-[10px] text-zinc-300"
+                >
+                  +50ms
+                </button>
+              </div>
+            </div>
+
+            <div className="space-y-2 rounded-md border border-hairline bg-obsidian p-3">
+              <div className="flex items-center justify-between">
+                <span className="inline-flex items-center gap-1.5 font-mono text-[10px] font-semibold uppercase tracking-wider text-zinc-300">
+                  <Crosshair className="h-3.5 w-3.5 text-accent-purple" />
+                  4-CORNER TARGET
+                </span>
+                <button
+                  type="button"
+                  disabled={clicksA.length !== 4 || clicksB.length !== 4}
+                  onClick={handleCalibratePrecisionTarget}
+                  className="rounded border border-hairline-strong bg-surface-raised px-2 py-1 font-mono text-[10px] text-zinc-100 hover:border-accent-purple disabled:opacity-40"
+                >
+                  Solve Rig [R|t]
+                </button>
+              </div>
+              <div className="grid grid-cols-3 gap-1.5 font-mono text-[10px]">
+                <select
+                  value={calOrientation}
+                  onChange={(e) => {
+                    setCalOrientation(e.target.value as CalibrationOrientation)
+                    setRig(null)
+                  }}
+                  className="col-span-3 rounded border border-hairline bg-surface px-2 py-1 text-zinc-200"
+                >
+                  <option value="floor_z_up">Floor Tape Square (Z-up)</option>
+                  <option value="board_y_up">Upright Board (Y-up)</option>
+                </select>
+                <label className="text-zinc-500">
+                  W (m)
+                  <input
+                    type="number"
+                    step={0.1}
+                    min={0.1}
+                    value={targetWidthM}
+                    onChange={(e) => {
+                      setTargetWidthM(Number(e.target.value) || 1)
+                      setRig(null)
+                    }}
+                    className="mt-0.5 w-full rounded border border-hairline bg-surface px-1.5 py-1 text-zinc-100"
+                  />
+                </label>
+                <label className="text-zinc-500">
+                  H (m)
+                  <input
+                    type="number"
+                    step={0.1}
+                    min={0.1}
+                    value={targetHeightM}
+                    onChange={(e) => {
+                      setTargetHeightM(Number(e.target.value) || 1)
+                      setRig(null)
+                    }}
+                    className="mt-0.5 w-full rounded border border-hairline bg-surface px-1.5 py-1 text-zinc-100"
+                  />
+                </label>
+                <div className="flex flex-col justify-end text-right text-zinc-400">
+                  <span>{rig ? `${rig.baselineMeters.toFixed(2)}m` : '--'}</span>
+                  <span>{rig ? `${rig.convergenceAngleDeg.toFixed(0)}\u00b0` : 'UNSOLVED'}</span>
                 </div>
               </div>
-            )}
+            </div>
 
-            <button
-              type="button"
-              disabled={!fileA || !fileB || !rig}
-              onClick={() => void handleRunDual3d()}
-              className={`inline-flex w-full items-center justify-center gap-1.5 rounded-md px-3 py-2 text-xs font-semibold transition disabled:opacity-40 ${
-                extractBusy
-                  ? 'border border-rose-500/60 bg-rose-500/15 text-rose-200'
-                  : 'bg-accent-orange text-zinc-950 hover:bg-[#ff703d]'
-              }`}
-            >
-              {extractBusy ? (
-                <>
-                  <X className="h-3.5 w-3.5" /> Abort 3D Extraction
-                </>
-              ) : (
-                <>
-                  <Activity className="h-3.5 w-3.5" /> Reconstruct Dual-Phone 3D
-                </>
+            <div className="flex flex-col justify-between space-y-2 rounded-md border border-hairline bg-obsidian p-3">
+              <div className="text-[11px] text-zinc-400">
+                Use Precision Target mode for mechanical phantom ground-truth benchmarks.
+              </div>
+              {extractBusy && (
+                <div className="space-y-1">
+                  <div className="flex justify-between font-mono text-[10px] text-zinc-300">
+                    <span className="truncate">{extractMsg}</span>
+                    <span>{extractPct}%</span>
+                  </div>
+                  <div className="h-1.5 w-full overflow-hidden rounded-sm bg-surface-raised">
+                    <div className="h-full bg-accent-orange transition-all" style={{ width: `${extractPct}%` }} />
+                  </div>
+                </div>
               )}
-            </button>
+              <button
+                type="button"
+                disabled={!canLaunch}
+                onClick={() => void handleRunDual3d()}
+                className={`inline-flex w-full items-center justify-center gap-1.5 rounded-md px-3 py-2 text-xs font-semibold transition disabled:opacity-40 ${
+                  extractBusy
+                    ? 'border border-rose-500/60 bg-rose-500/15 text-rose-200'
+                    : 'bg-accent-orange text-zinc-950 hover:bg-[#ff703d]'
+                }`}
+              >
+                {extractBusy ? 'Abort Extraction' : 'Reconstruct Precision 3D'}
+              </button>
+            </div>
           </div>
-        </div>
+        )}
       </section>
 
-      {/* Interactive 3D Orbit Viewport + Replay Controls + OpenSim Exports */}
       {session && (
         <section className="space-y-4 rounded-lg border border-hairline bg-surface p-4">
           <div className="flex flex-wrap items-start justify-between gap-3 border-b border-hairline pb-3">
@@ -937,7 +1090,6 @@ export function Dual3dStudio() {
             </div>
           </div>
 
-          {/* 3D KPI Row */}
           <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-5">
             <div className="rounded-md border border-hairline bg-obsidian p-3">
               <div className="font-mono text-[10px] uppercase text-zinc-500">PEAK 3D KNEE FLEXION</div>
@@ -978,27 +1130,29 @@ export function Dual3dStudio() {
             </div>
 
             <div className="rounded-md border border-hairline bg-obsidian p-3">
-              <div className="font-mono text-[10px] uppercase text-zinc-500">REPROJECTION / RAY MISS</div>
+              <div className="font-mono text-[10px] uppercase text-zinc-500">QUALITY GATE / REPROJ</div>
               <div className="mt-1 font-mono text-xl font-semibold tabular-nums text-white">
-                {session.triangulation.meanReprojErrorPx.toFixed(2)} px
+                {autoCalStats
+                  ? `${autoCalStats.worstCamAngularErrorMrad.toFixed(1)} mrad`
+                  : `${session.triangulation.meanReprojErrorPx.toFixed(2)} px`}
               </div>
               <div className="mt-0.5 font-mono text-[10px] text-zinc-500">
-                P95 {session.triangulation.p95ReprojErrorPx.toFixed(1)}px &middot; {session.triangulation.meanRayMissMm.toFixed(1)} mm
+                {session.triangulation.meanReprojErrorPx.toFixed(1)}px &middot; {session.triangulation.meanRayMissMm.toFixed(1)} mm ray
               </div>
             </div>
 
             <div className="rounded-md border border-hairline bg-obsidian p-3">
-              <div className="font-mono text-[10px] uppercase text-zinc-500">STEREO RIG GEOMETRY</div>
+              <div className="font-mono text-[10px] uppercase text-zinc-500">SOLVED PHONE RIG</div>
               <div className="mt-1 font-mono text-xl font-semibold tabular-nums text-zinc-100">
                 {session.rig.baselineMeters.toFixed(2)} m
               </div>
               <div className="mt-0.5 font-mono text-[10px] text-zinc-500">
-                {session.rig.convergenceAngleDeg.toFixed(1)}&deg; angle &middot; IK adj {session.ik.meanJointAdjustmentMm.toFixed(1)} mm
+                {session.rig.convergenceAngleDeg.toFixed(1)}&deg; &middot; &Delta;H{' '}
+                {Math.abs(session.rig.camA.centerWorld.y - session.rig.camB.centerWorld.y).toFixed(2)}m
               </div>
             </div>
           </div>
 
-          {/* 3D Interactive Skeleton Viewport */}
           <Viewport3D
             frame={activeFrame3d}
             kinematics={activeKin3d}
@@ -1007,7 +1161,6 @@ export function Dual3dStudio() {
             upAxis={sessionUpAxis}
           />
 
-          {/* 3D Playback Deck */}
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-hairline bg-obsidian px-3 py-2">
             <div className="flex items-center gap-1.5">
               <button
@@ -1071,7 +1224,6 @@ export function Dual3dStudio() {
             </div>
           </div>
 
-          {/* 3D Grood-Suntay & vGRF Charts (Click to Seek 3D Viewport) */}
           <div className="grid gap-3 lg:grid-cols-2">
             <div className="rounded-md border border-hairline bg-obsidian p-3.5">
               <div className="mb-2 flex items-center justify-between font-mono text-[11px]">
@@ -1148,7 +1300,6 @@ export function Dual3dStudio() {
             </div>
           </div>
 
-          {/* Rigid Bone-Length IK Ablation Table */}
           {session.ik.stabilityAblation.length > 0 && (
             <div className="overflow-x-auto rounded-md border border-hairline bg-obsidian">
               <div className="border-b border-hairline bg-surface-raised px-3.5 py-2 font-mono text-[10px] uppercase tracking-widest text-zinc-400">

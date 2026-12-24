@@ -16,6 +16,12 @@ export interface EigenResult {
   eigenvectors: number[][]
 }
 
+export interface Svd3x3Result {
+  U: Mat3
+  S: [number, number, number]
+  V: Mat3
+}
+
 export function vec3(x: number, y: number, z: number): Vec3 {
   return { x, y, z }
 }
@@ -71,6 +77,14 @@ export function mat3Identity(): Mat3 {
     [1, 0, 0],
     [0, 1, 0],
     [0, 0, 1],
+  ]
+}
+
+export function skew3(v: Vec3): Mat3 {
+  return [
+    [0, -v.z, v.y],
+    [v.z, 0, -v.x],
+    [-v.y, v.x, 0],
   ]
 }
 
@@ -135,9 +149,6 @@ export function mat3Inv(m: Mat3): Mat3 | null {
   ]
 }
 
-/**
- * Rodrigues' rotation formula: exp([w]_x) for rotation vector w (radians).
- */
 export function rodriguesToMat3(w: Vec3): Mat3 {
   const theta = norm3(w)
   if (theta < 1e-12) return mat3Identity()
@@ -155,9 +166,6 @@ export function rodriguesToMat3(w: Vec3): Mat3 {
   ]
 }
 
-/**
- * Cyclic Jacobi eigendecomposition for real symmetric n x n matrices.
- */
 export function jacobiSymmetricEigen(matrix: readonly (readonly number[])[], maxSweeps = 100): EigenResult {
   const n = matrix.length
   const a: number[][] = matrix.map((row) => [...row])
@@ -222,9 +230,61 @@ export function jacobiSymmetricEigen(matrix: readonly (readonly number[])[], max
 }
 
 /**
- * Finds the unit right singular vector corresponding to the smallest singular value of m x n
- * matrix A (minimizing ||A x|| subject to ||x|| = 1) via Jacobi eigendecomposition of A^T A.
+ * Full 3x3 Singular Value Decomposition A = U * diag(S) * V^T with S[0] >= S[1] >= S[2] >= 0.
  */
+export function svd3x3(A: Mat3): Svd3x3Result {
+  const ata = mat3Mul(mat3Transpose(A), A)
+  const { eigenvalues, eigenvectors } = jacobiSymmetricEigen(ata, 100)
+
+  const order = [0, 1, 2].sort((i, j) => eigenvalues[j] - eigenvalues[i])
+  const s0 = Math.sqrt(Math.max(0, eigenvalues[order[0]]))
+  const s1 = Math.sqrt(Math.max(0, eigenvalues[order[1]]))
+  const s2 = Math.sqrt(Math.max(0, eigenvalues[order[2]]))
+
+  const vCols: [Vec3, Vec3, Vec3] = [
+    normalize3(vec3(eigenvectors[0][order[0]], eigenvectors[1][order[0]], eigenvectors[2][order[0]])),
+    normalize3(vec3(eigenvectors[0][order[1]], eigenvectors[1][order[1]], eigenvectors[2][order[1]])),
+    normalize3(vec3(eigenvectors[0][order[2]], eigenvectors[1][order[2]], eigenvectors[2][order[2]])),
+  ]
+
+  let V: Mat3 = [
+    [vCols[0].x, vCols[1].x, vCols[2].x],
+    [vCols[0].y, vCols[1].y, vCols[2].y],
+    [vCols[0].z, vCols[1].z, vCols[2].z],
+  ]
+  if (mat3Det(V) < 0) {
+    vCols[2] = scale3(vCols[2], -1)
+    V = [
+      [vCols[0].x, vCols[1].x, vCols[2].x],
+      [vCols[0].y, vCols[1].y, vCols[2].y],
+      [vCols[0].z, vCols[1].z, vCols[2].z],
+    ]
+  }
+
+  const pickOrtho = (a: Vec3): Vec3 => {
+    const ref = Math.abs(a.x) < 0.8 ? vec3(1, 0, 0) : vec3(0, 1, 0)
+    return normalize3(cross3(a, ref))
+  }
+
+  const u0 = s0 > 1e-10 ? normalize3(mat3MulVec(A, vCols[0])) : vec3(1, 0, 0)
+  let u1 = s1 > 1e-10 ? normalize3(mat3MulVec(A, vCols[1])) : pickOrtho(u0)
+  u1 = normalize3(sub3(u1, scale3(u0, dot3(u1, u0))))
+  if (norm3(u1) < 0.5) u1 = pickOrtho(u0)
+
+  let u2 = normalize3(cross3(u0, u1))
+  if (s2 > 1e-10 && dot3(u2, mat3MulVec(A, vCols[2])) < 0) {
+    u2 = scale3(u2, -1)
+  }
+
+  const U: Mat3 = [
+    [u0.x, u1.x, u2.x],
+    [u0.y, u1.y, u2.y],
+    [u0.z, u1.z, u2.z],
+  ]
+
+  return { U, S: [s0, s1, s2], V }
+}
+
 export function smallestRightSingularVector(A: readonly (readonly number[])[]): number[] {
   const m = A.length
   if (m === 0) return []
@@ -265,10 +325,6 @@ export function smallestRightSingularVector(A: readonly (readonly number[])[]): 
   return len > 1e-12 ? vec.map((x) => x / len) : vec
 }
 
-/**
- * Projects an approximate 3x3 rotation matrix onto the closest exact proper rotation in SO(3)
- * (minimizing Frobenius norm via polar decomposition R_opt = R * (R^T R)^{-1/2}).
- */
 export function projectToSO3(raw: Mat3): Mat3 {
   const rt = mat3Transpose(raw)
   const s = mat3Mul(rt, raw)
@@ -298,9 +354,6 @@ export function projectToSO3(raw: Mat3): Mat3 {
   return rOpt
 }
 
-/**
- * Solves dense linear system A x = b using Gaussian elimination with partial pivoting.
- */
 export function solveLinearSystem(A: readonly (readonly number[])[], b: readonly number[]): number[] | null {
   const n = b.length
   if (n === 0 || A.length !== n) return null
