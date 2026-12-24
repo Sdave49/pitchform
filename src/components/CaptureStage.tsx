@@ -1,42 +1,55 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import type { ChangeEvent, CSSProperties, DragEvent } from 'react'
+import type { ChangeEvent, CSSProperties, DragEvent, MouseEvent } from 'react'
 import {
   Activity,
   Camera,
   CameraOff,
   Circle,
+  Compass,
+  Crosshair,
   Download,
   EyeOff,
   Frame,
   Pause,
   Play,
   RefreshCw,
+  Scissors,
   SkipBack,
   SkipForward,
   Square,
+  Timer,
   Trash2,
   Upload,
+  X,
 } from 'lucide-react'
+import { TelemetryRail } from './TelemetryRail'
+import { analyzeSession } from '../engine/analyzeSession'
 import {
   MAX_RECORDED_FRAMES,
   appendRecordedFrame,
+  buildTrimBounds,
   computeNextFrameTime,
+  computeProtractorAngleDeg,
   evaluateTrackingQuality,
   formatCaptureExportFilename,
   formatMediaTime,
-  getPrivacyMaskGeometry,
   isSupportedVideoFile,
 } from '../engine/captureUtils'
-import type { RawCaptureSession, TrackingAssessment } from '../engine/captureUtils'
+import type {
+  ProtractorPoint,
+  RawCaptureSession,
+  TrackingAssessment,
+} from '../engine/captureUtils'
 import {
-  LEFT_LEG_CONNECTIONS,
-  POSE_LANDMARK,
-  RIGHT_LEG_CONNECTIONS,
-  SKELETON_JOINT_INDICES,
-  TORSO_BRIDGE_CONNECTIONS,
-} from '../engine/landmarks'
+  captureRepPeakSnapshots,
+  extractClipDeterministic,
+  seekVideoDeterministic,
+} from '../engine/clipExtractor'
+import { extractFrameKinematics } from '../engine/metrics'
+import type { FrameKinematics } from '../engine/metrics'
 import { PitchFormPoseTracker } from '../engine/poseTracker'
 import { LandmarkSmoother } from '../engine/smoothing'
+import { drawStageOverlay } from '../engine/stageRenderer'
 import type {
   CameraPlane,
   CaptureMode,
@@ -44,7 +57,6 @@ import type {
   LandmarkSample,
   ModelQuality,
   RecordedFrame,
-  TrackingQuality,
 } from '../types/report'
 
 interface RvfcMetadata {
@@ -78,7 +90,31 @@ function getRvfcApi(video: HTMLVideoElement): RvfcApi | null {
   return null
 }
 
-function captureSnapshotDataUrl(
+function playCountdownTone(freqHz: number, durationMs = 90): void {
+  try {
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
+    if (!AudioCtx) return
+    const ctx = new AudioCtx()
+    const osc = ctx.createOscillator()
+    const gain = ctx.createGain()
+    osc.type = 'sine'
+    osc.frequency.value = freqHz
+    gain.gain.value = 0.08
+    osc.connect(gain)
+    gain.connect(ctx.destination)
+    osc.start()
+    osc.stop(ctx.currentTime + durationMs / 1000)
+    setTimeout(() => {
+      void ctx.close()
+    }, durationMs + 60)
+  } catch {
+    // Ignore audio context restrictions
+  }
+}
+
+function captureLiveSnapshot(
   video: HTMLVideoElement,
   overlayCanvas: HTMLCanvasElement,
   mirror: boolean,
@@ -93,7 +129,6 @@ function captureSnapshotDataUrl(
     offscreen.height = outH
     const ctx = offscreen.getContext('2d')
     if (!ctx) return undefined
-
     ctx.save()
     if (mirror) {
       ctx.translate(outW, 0)
@@ -108,135 +143,59 @@ function captureSnapshotDataUrl(
   }
 }
 
+function findNearestFrameIndex(frames: readonly RecordedFrame[], targetMs: number): number {
+  if (frames.length <= 1) return 0
+  let lo = 0
+  let hi = frames.length - 1
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1
+    if (frames[mid].timestampMs < targetMs) lo = mid + 1
+    else hi = mid
+  }
+  if (lo > 0) {
+    const dPrev = Math.abs(frames[lo - 1].timestampMs - targetMs)
+    const dCurr = Math.abs(frames[lo].timestampMs - targetMs)
+    if (dPrev < dCurr) return lo - 1
+  }
+  return lo
+}
+
+export interface ExternalSeekRequest {
+  timeSec: number
+  nonce: number
+}
+
 interface CaptureStageProps {
   drill: DrillConfig
   cameraPlane: CameraPlane
+  horizonTiltDeg?: number
+  referenceCapture?: RawCaptureSession | null
+  externalSeek?: ExternalSeekRequest | null
   onModeChange?: (mode: CaptureMode) => void
   onCaptureReady?: (capture: RawCaptureSession | null) => void
+  onPlaybackTimeChange?: (timeSec: number | null) => void
 }
 
 const PLAYBACK_RATES = [0.25, 0.5, 1] as const
 const RECORDED_FPS_OPTIONS = [30, 60, 120, 240] as const
+const COUNTDOWN_OPTIONS = [0, 3, 5] as const
 
 const IDLE_ASSESSMENT: TrackingAssessment = {
   quality: 'warn',
   avgVisibility: 0,
   minVisibility: 0,
-  message: 'Start camera or upload a clip',
-}
-
-function drawFramingGuide(ctx: CanvasRenderingContext2D, w: number, h: number): void {
-  const stroke = Math.max(1.5, Math.round(Math.min(w, h) * 0.0025))
-  const padX = w * 0.1
-  const padTop = h * 0.06
-  const padBottom = h * 0.06
-  const corner = Math.min(w, h) * 0.07
-
-  ctx.save()
-  ctx.strokeStyle = 'rgba(244, 244, 245, 0.32)'
-  ctx.lineWidth = stroke
-
-  const corners: ReadonlyArray<readonly [number, number, number, number]> = [
-    [padX, padTop, 1, 1],
-    [w - padX, padTop, -1, 1],
-    [padX, h - padBottom, 1, -1],
-    [w - padX, h - padBottom, -1, -1],
-  ]
-  ctx.beginPath()
-  for (const [cx, cy, dx, dy] of corners) {
-    ctx.moveTo(cx + dx * corner, cy)
-    ctx.lineTo(cx, cy)
-    ctx.lineTo(cx, cy + dy * corner)
-  }
-  ctx.stroke()
-
-  ctx.setLineDash([Math.max(5, h * 0.012), Math.max(5, h * 0.012)])
-  ctx.strokeStyle = 'rgba(139, 92, 246, 0.32)'
-  ctx.beginPath()
-  ctx.moveTo(w / 2, padTop)
-  ctx.lineTo(w / 2, h - padBottom)
-  ctx.stroke()
-
-  ctx.strokeStyle = 'rgba(255, 107, 44, 0.28)'
-  ctx.beginPath()
-  ctx.moveTo(padX, h * 0.9)
-  ctx.lineTo(w - padX, h * 0.9)
-  ctx.stroke()
-  ctx.restore()
-}
-
-function drawOverlay(
-  canvas: HTMLCanvasElement,
-  landmarks: LandmarkSample[] | null,
-  faceMask: boolean,
-  showGuide: boolean,
-): void {
-  const ctx = canvas.getContext('2d')
-  if (!ctx) return
-
-  const w = canvas.width
-  const h = canvas.height
-  ctx.clearRect(0, 0, w, h)
-
-  if (showGuide && w > 0 && h > 0) {
-    drawFramingGuide(ctx, w, h)
-  }
-  if (!landmarks) return
-
-  const drawSegments = (segments: ReadonlyArray<readonly [number, number]>, color: string) => {
-    ctx.strokeStyle = color
-    ctx.lineWidth = Math.max(3, Math.round(Math.min(w, h) * 0.006))
-    ctx.lineCap = 'round'
-    ctx.beginPath()
-    for (const [a, b] of segments) {
-      const p1 = landmarks[a]
-      const p2 = landmarks[b]
-      if (!p1 || !p2 || p1.visibility < 0.25 || p2.visibility < 0.25) continue
-      ctx.moveTo(p1.x * w, p1.y * h)
-      ctx.lineTo(p2.x * w, p2.y * h)
-    }
-    ctx.stroke()
-  }
-
-  drawSegments(TORSO_BRIDGE_CONNECTIONS, 'rgba(244, 244, 245, 0.72)')
-  drawSegments(LEFT_LEG_CONNECTIONS, '#8B5CF6')
-  drawSegments(RIGHT_LEG_CONNECTIONS, '#FF6B2C')
-
-  const jointRadius = Math.max(4, Math.round(Math.min(w, h) * 0.0082))
-  for (const idx of SKELETON_JOINT_INDICES) {
-    const pt = landmarks[idx]
-    if (!pt || pt.visibility < 0.25) continue
-
-    ctx.fillStyle = '#0B0C10'
-    ctx.beginPath()
-    ctx.arc(pt.x * w, pt.y * h, jointRadius + 1.5, 0, Math.PI * 2)
-    ctx.fill()
-
-    ctx.fillStyle = idx % 2 === 0 ? '#FF6B2C' : '#8B5CF6'
-    ctx.beginPath()
-    ctx.arc(pt.x * w, pt.y * h, jointRadius - 0.5, 0, Math.PI * 2)
-    ctx.fill()
-  }
-
-  if (faceMask) {
-    const mask = getPrivacyMaskGeometry(landmarks, w, h)
-    if (mask) {
-      ctx.fillStyle = 'rgba(11, 12, 16, 0.94)'
-      ctx.beginPath()
-      ctx.arc(mask.cx, mask.cy, mask.radius, 0, Math.PI * 2)
-      ctx.fill()
-      ctx.strokeStyle = 'rgba(255, 107, 44, 0.45)'
-      ctx.lineWidth = Math.max(2, Math.round(Math.min(w, h) * 0.003))
-      ctx.stroke()
-    }
-  }
+  message: 'Start camera, upload slow-mo clip, or load a reference trial',
 }
 
 export function CaptureStage({
   drill,
   cameraPlane,
+  horizonTiltDeg = 0,
+  referenceCapture = null,
+  externalSeek = null,
   onModeChange,
   onCaptureReady,
+  onPlaybackTimeChange,
 }: CaptureStageProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null)
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
@@ -247,102 +206,157 @@ export function CaptureStage({
   const objectUrlRef = useRef<string | null>(null)
   const cameraReqIdRef = useRef<number>(0)
   const loopHandleRef = useRef<{ type: 'rvfc' | 'raf'; id: number } | null>(null)
+  const replayRafRef = useRef<number | null>(null)
+  const extractAbortRef = useRef<AbortController | null>(null)
+  const countdownTimerRef = useRef<number | null>(null)
 
   const lastRawRef = useRef<LandmarkSample[] | null>(null)
   const lastSmoothedRef = useRef<LandmarkSample[] | null>(null)
+  const lastWorldRef = useRef<LandmarkSample[] | null>(null)
   const lastUiTickRef = useRef<number>(0)
-  const videoDimsRef = useRef<{ w: number; h: number }>({ w: 16, h: 9 })
+  const videoDimsRef = useRef<{ w: number; h: number }>({ w: 1280, h: 720 })
+  const activeTrimStartSecRef = useRef<number>(0)
 
   const recordedFramesRef = useRef<RecordedFrame[]>([])
   const recordingStartMsRef = useRef<number | null>(null)
   const isRecordingRef = useRef<boolean>(false)
-  const isScanningRef = useRef<boolean>(false)
-  const peakHipYRef = useRef<number>(-1)
-  const lastSnapAtRef = useRef<number>(0)
-  const bestSnapshotRef = useRef<string | undefined>(undefined)
+  const liveSnapRef = useRef<string | undefined>(undefined)
 
-  const [mode, setMode] = useState<CaptureMode>('live')
+  const [stageMode, setStageMode] = useState<'live' | 'video' | 'replay'>('live')
   const [modelQuality, setModelQuality] = useState<ModelQuality>('full')
   const [modelReloadNonce, setModelReloadNonce] = useState<number>(0)
   const [modelStatus, setModelStatus] = useState<'loading' | 'ready' | 'error'>('loading')
-  const [modelMeta, setModelMeta] = useState<string>('')
+  const [delegateUsed, setDelegateUsed] = useState<'GPU' | 'CPU'>('GPU')
+  const [gpuFailover, setGpuFailover] = useState<boolean>(false)
+  const [inferenceMs, setInferenceMs] = useState<number>(0)
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
 
   const [cameraActive, setCameraActive] = useState<boolean>(false)
   const [facingMode, setFacingMode] = useState<'user' | 'environment'>('user')
+  const [countdownSec, setCountdownSec] = useState<number>(3)
+  const [countdownRemaining, setCountdownRemaining] = useState<number | null>(null)
+
   const [videoLoaded, setVideoLoaded] = useState<boolean>(false)
   const [videoName, setVideoName] = useState<string | null>(null)
   const [isPlaying, setIsPlaying] = useState<boolean>(false)
   const [isDragging, setIsDragging] = useState<boolean>(false)
-  const [playbackRate, setPlaybackRate] = useState<number>(1)
-  const [recordedFps, setRecordedFps] = useState<number>(60)
+  const [playbackRate, setPlaybackRate] = useState<number>(0.5)
+  const [recordedFps, setRecordedFps] = useState<number>(120)
   const [currentTime, setCurrentTime] = useState<number>(0)
   const [duration, setDuration] = useState<number>(0)
-  const [videoDims, setVideoDims] = useState<{ w: number; h: number }>({ w: 16, h: 9 })
+  const [trimInSec, setTrimInSec] = useState<number | null>(null)
+  const [trimOutSec, setTrimOutSec] = useState<number | null>(null)
+  const [videoDims, setVideoDims] = useState<{ w: number; h: number }>({ w: 1280, h: 720 })
+
+  const [isExtracting, setIsExtracting] = useState<boolean>(false)
+  const [extractPct, setExtractPct] = useState<number>(0)
+  const [extractStatusText, setExtractStatusText] = useState<string>('')
 
   const [useSmoothing, setUseSmoothing] = useState<boolean>(true)
   const [faceMask, setFaceMask] = useState<boolean>(true)
   const [showGuide, setShowGuide] = useState<boolean>(true)
+  const [showPlumbLine, setShowPlumbLine] = useState<boolean>(true)
+  const [showAngleArcs, setShowAngleArcs] = useState<boolean>(true)
+  const [protractorEnabled, setProtractorEnabled] = useState<boolean>(false)
+  const [protractorPoints, setProtractorPoints] = useState<ProtractorPoint[]>([])
+
   const [trackingBadge, setTrackingBadge] = useState<TrackingAssessment>(IDLE_ASSESSMENT)
+  const [liveKinematics, setLiveKinematics] = useState<FrameKinematics | null>(null)
+  const [liveLandmarks, setLiveLandmarks] = useState<LandmarkSample[] | null>(null)
 
   const [isRecording, setIsRecording] = useState<boolean>(false)
-  const [isScanning, setIsScanning] = useState<boolean>(false)
   const [recordedCount, setRecordedCount] = useState<number>(0)
   const [captureCapped, setCaptureCapped] = useState<boolean>(false)
   const [latestCapture, setLatestCapture] = useState<RawCaptureSession | null>(null)
 
-  const modeRef = useRef(mode)
+  const [replayFrameIdx, setReplayFrameIdx] = useState<number>(0)
+  const [replayPlaying, setReplayPlaying] = useState<boolean>(false)
+
+  const stageModeRef = useRef(stageMode)
   const facingModeRef = useRef(facingMode)
   const videoLoadedRef = useRef(videoLoaded)
   const useSmoothingRef = useRef(useSmoothing)
   const faceMaskRef = useRef(faceMask)
   const showGuideRef = useRef(showGuide)
+  const showPlumbRef = useRef(showPlumbLine)
+  const showArcsRef = useRef(showAngleArcs)
+  const protractorPointsRef = useRef(protractorPoints)
   const drillRef = useRef(drill)
   const cameraPlaneRef = useRef(cameraPlane)
+  const horizonRef = useRef(horizonTiltDeg)
   const recordedFpsRef = useRef(recordedFps)
   const modelQualityRef = useRef(modelQuality)
   const onCaptureReadyRef = useRef(onCaptureReady)
   const onModeChangeRef = useRef(onModeChange)
+  const onPlaybackTimeRef = useRef(onPlaybackTimeChange)
+  const replayFrameIdxRef = useRef(replayFrameIdx)
 
   useEffect(() => {
-    modeRef.current = mode
+    stageModeRef.current = stageMode
     facingModeRef.current = facingMode
     videoLoadedRef.current = videoLoaded
     useSmoothingRef.current = useSmoothing
     faceMaskRef.current = faceMask
     showGuideRef.current = showGuide
+    showPlumbRef.current = showPlumbLine
+    showArcsRef.current = showAngleArcs
+    protractorPointsRef.current = protractorPoints
     drillRef.current = drill
     cameraPlaneRef.current = cameraPlane
+    horizonRef.current = horizonTiltDeg
     recordedFpsRef.current = recordedFps
     modelQualityRef.current = modelQuality
     onCaptureReadyRef.current = onCaptureReady
     onModeChangeRef.current = onModeChange
+    onPlaybackTimeRef.current = onPlaybackTimeChange
+    replayFrameIdxRef.current = replayFrameIdx
   }, [
-    mode,
+    stageMode,
     facingMode,
     videoLoaded,
     useSmoothing,
     faceMask,
     showGuide,
+    showPlumbLine,
+    showAngleArcs,
+    protractorPoints,
     drill,
     cameraPlane,
+    horizonTiltDeg,
     recordedFps,
     modelQuality,
     onCaptureReady,
     onModeChange,
+    onPlaybackTimeChange,
+    replayFrameIdx,
   ])
+
+  const cancelCountdown = useCallback(() => {
+    if (countdownTimerRef.current !== null) {
+      window.clearInterval(countdownTimerRef.current)
+      countdownTimerRef.current = null
+    }
+    setCountdownRemaining(null)
+  }, [])
 
   const cancelLoop = useCallback(() => {
     const video = videoRef.current
     const handle = loopHandleRef.current
     if (!handle) return
     if (handle.type === 'rvfc' && video) {
-      const api = getRvfcApi(video)
-      api?.cancel(handle.id)
+      getRvfcApi(video)?.cancel(handle.id)
     } else if (handle.type === 'raf') {
       cancelAnimationFrame(handle.id)
     }
     loopHandleRef.current = null
+  }, [])
+
+  const cancelReplayLoop = useCallback(() => {
+    if (replayRafRef.current !== null) {
+      cancelAnimationFrame(replayRafRef.current)
+      replayRafRef.current = null
+    }
+    setReplayPlaying(false)
   }, [])
 
   const stopStream = useCallback(() => {
@@ -355,17 +369,135 @@ export function CaptureStage({
     setCameraActive(false)
   }, [])
 
-  const finishRecording = useCallback((cappedOverride = false) => {
-    const wasActive = isRecordingRef.current || isScanningRef.current
+  const drawCurrentOverlay = useCallback(
+    (pts: readonly LandmarkSample[] | null, isReplayBackdrop: boolean) => {
+      const canvas = canvasRef.current
+      if (!canvas) return
+      const dims = videoDimsRef.current
+      const aspectRatio = dims.w > 0 && dims.h > 0 ? dims.w / dims.h : 16 / 9
+      const mirrored = stageModeRef.current === 'live' && facingModeRef.current === 'user'
+
+      drawStageOverlay(canvas, pts, {
+        faceMask: faceMaskRef.current,
+        showGuide: showGuideRef.current,
+        showPlumbLine: showPlumbRef.current,
+        showAngleArcs: showArcsRef.current,
+        showReplayBackdrop: isReplayBackdrop,
+        cameraPlane: cameraPlaneRef.current,
+        mirrored,
+        protractorPoints: protractorPointsRef.current,
+        aspectRatio,
+      })
+    },
+    [],
+  )
+
+  const renderReplayFrameAtIndex = useCallback(
+    (capture: RawCaptureSession, idx: number) => {
+      const canvas = canvasRef.current
+      if (!canvas || capture.frames.length === 0) return
+      const safeIdx = Math.max(0, Math.min(capture.frames.length - 1, idx))
+      const frame = capture.frames[safeIdx]
+      const targetW = 1280
+      const targetH = Math.max(360, Math.round(targetW / (capture.aspectRatio || 16 / 9)))
+      if (canvas.width !== targetW || canvas.height !== targetH) {
+        canvas.width = targetW
+        canvas.height = targetH
+      }
+      if (videoDimsRef.current.w !== targetW || videoDimsRef.current.h !== targetH) {
+        videoDimsRef.current = { w: targetW, h: targetH }
+        setVideoDims({ w: targetW, h: targetH })
+      }
+
+      lastRawRef.current = frame.landmarks
+      lastSmoothedRef.current = frame.landmarks
+      lastWorldRef.current = frame.worldLandmarks ?? null
+      drawCurrentOverlay(frame.landmarks, true)
+
+      const kin = extractFrameKinematics(frame.landmarks, frame.timestampMs, {
+        aspectRatio: capture.aspectRatio,
+        cameraPlane: cameraPlaneRef.current,
+        horizonTiltDeg: horizonRef.current,
+        worldLandmarks: frame.worldLandmarks ?? null,
+      })
+      setReplayFrameIdx(safeIdx)
+      setCurrentTime(frame.timestampMs / 1000)
+      setLiveKinematics(kin)
+      setLiveLandmarks(frame.landmarks)
+      setTrackingBadge(evaluateTrackingQuality(frame.landmarks))
+      onPlaybackTimeRef.current?.(frame.timestampMs / 1000)
+    },
+    [drawCurrentOverlay],
+  )
+
+  // Activate animated Reference Trial replay whenever referenceCapture changes
+  useEffect(() => {
+    if (!referenceCapture || referenceCapture.frames.length === 0) return
+    cancelCountdown()
+    cancelLoop()
+    cancelReplayLoop()
+    stopStream()
+    extractAbortRef.current?.abort()
+    setIsExtracting(false)
+    setVideoLoaded(false)
+    setVideoName(referenceCapture.demoLabel ?? 'Reference Trial')
+    setStageMode('replay')
+    setDuration(referenceCapture.durationSec)
+    setRecordedFps(referenceCapture.recordedFps)
+    setRecordedCount(referenceCapture.frameCount)
+    setLatestCapture(referenceCapture)
+    setProtractorPoints([])
+    activeTrimStartSecRef.current = 0
+    onModeChangeRef.current?.('video')
+
+    requestAnimationFrame(() => {
+      renderReplayFrameAtIndex(referenceCapture, 0)
+    })
+  }, [referenceCapture, cancelCountdown, cancelLoop, cancelReplayLoop, renderReplayFrameAtIndex, stopStream])
+
+  // Replay animation loop
+  useEffect(() => {
+    if (!replayPlaying || stageMode !== 'replay' || !referenceCapture || referenceCapture.frames.length < 2) {
+      return
+    }
+    const frames = referenceCapture.frames
+    const maxMs = frames[frames.length - 1].timestampMs
+    let currentMs = frames[replayFrameIdxRef.current]?.timestampMs ?? 0
+    if (currentMs >= maxMs - 5) currentMs = 0
+    let lastNow = performance.now()
+
+    const tick = (now: number) => {
+      const dtMs = Math.min(80, now - lastNow) * playbackRate
+      lastNow = now
+      currentMs += dtMs
+      if (currentMs >= maxMs) {
+        renderReplayFrameAtIndex(referenceCapture, frames.length - 1)
+        setReplayPlaying(false)
+        replayRafRef.current = null
+        return
+      }
+      const nextIdx = findNearestFrameIndex(frames, currentMs)
+      renderReplayFrameAtIndex(referenceCapture, nextIdx)
+      replayRafRef.current = requestAnimationFrame(tick)
+    }
+
+    replayRafRef.current = requestAnimationFrame(tick)
+    return () => {
+      if (replayRafRef.current !== null) {
+        cancelAnimationFrame(replayRafRef.current)
+        replayRafRef.current = null
+      }
+    }
+  }, [replayPlaying, stageMode, referenceCapture, playbackRate, renderReplayFrameAtIndex])
+
+  const finishLiveRecording = useCallback((cappedOverride = false) => {
+    const wasActive = isRecordingRef.current
     isRecordingRef.current = false
-    isScanningRef.current = false
     recordingStartMsRef.current = null
     setIsRecording(false)
-    setIsScanning(false)
 
     const frames = recordedFramesRef.current
     if (!wasActive && frames.length === 0) return
-
     setRecordedCount(frames.length)
     if (frames.length === 0) return
 
@@ -378,46 +510,48 @@ export function CaptureStage({
       schemaVersion: '1.0-capture',
       createdAtIso: new Date().toISOString(),
       drill: drillRef.current.id,
-      mode: modeRef.current,
+      mode: 'live',
       cameraPlane: cameraPlaneRef.current,
-      recordedFps: recordedFpsRef.current,
+      recordedFps: 30,
       modelQuality: modelQualityRef.current,
       aspectRatio,
       frameCount: frames.length,
       durationSec,
       capped: cappedOverride || frames.length >= MAX_RECORDED_FRAMES,
-      snapshotDataUrl: bestSnapshotRef.current,
-      frames: frames.map((frame) => ({
-        timestampMs: frame.timestampMs,
-        landmarks: frame.landmarks.map((lm) => ({ ...lm })),
+      snapshotDataUrl: liveSnapRef.current,
+      telemetry: {
+        method: 'live_stream',
+        targetFps: 30,
+        effectiveFps: durationSec > 0 ? Math.round((frames.length / durationSec) * 10) / 10 : 30,
+        requestedFrames: frames.length,
+        extractedFrames: frames.length,
+        missedDetections: 0,
+        meanInferenceMs: inferenceMs,
+        trimStartSec: 0,
+        trimEndSec: durationSec,
+        strideApplied: false,
+      },
+      frames: frames.map((f) => ({
+        timestampMs: f.timestampMs,
+        landmarks: f.landmarks.map((lm) => ({ ...lm })),
+        worldLandmarks: f.worldLandmarks?.map((lm) => ({ ...lm })),
       })),
     }
 
     setLatestCapture(session)
     onCaptureReadyRef.current?.(session)
-  }, [])
+  }, [inferenceMs])
 
   const clearCapture = useCallback(() => {
     isRecordingRef.current = false
-    isScanningRef.current = false
     recordingStartMsRef.current = null
     recordedFramesRef.current = []
-    peakHipYRef.current = -1
-    lastSnapAtRef.current = 0
-    bestSnapshotRef.current = undefined
+    liveSnapRef.current = undefined
     setIsRecording(false)
-    setIsScanning(false)
     setRecordedCount(0)
     setCaptureCapped(false)
     setLatestCapture(null)
     onCaptureReadyRef.current?.(null)
-  }, [])
-
-  const renderCached = useCallback(() => {
-    const canvas = canvasRef.current
-    if (!canvas) return
-    const pts = useSmoothingRef.current ? lastSmoothedRef.current : lastRawRef.current
-    drawOverlay(canvas, pts, faceMaskRef.current, showGuideRef.current)
   }, [])
 
   const processFrame = useCallback(
@@ -440,14 +574,20 @@ export function CaptureStage({
         setVideoDims({ w: video.videoWidth, h: video.videoHeight })
       }
 
-      const raw = tracker.detectFrame(video, timestampMs)
-      if (!raw) {
+      const detected = tracker.detectPoseFrame(video, timestampMs)
+      const info = tracker.getInfo()
+      if (!detected) {
         lastRawRef.current = null
         lastSmoothedRef.current = null
-        drawOverlay(canvas, null, faceMaskRef.current, showGuideRef.current)
+        lastWorldRef.current = null
+        drawCurrentOverlay(null, false)
         const now = performance.now()
         if (now - lastUiTickRef.current > 180) {
           lastUiTickRef.current = now
+          setDelegateUsed(info.delegate)
+          setGpuFailover(info.gpuFailover)
+          setLiveKinematics(null)
+          setLiveLandmarks(null)
           setTrackingBadge({
             quality: 'poor',
             avgVisibility: 0,
@@ -456,70 +596,75 @@ export function CaptureStage({
           })
           if (!isLiveFeed) {
             setCurrentTime(video.currentTime)
+            onPlaybackTimeRef.current?.(Math.max(0, video.currentTime - activeTrimStartSecRef.current))
           }
         }
         return
       }
 
-      const smoothed = smootherRef.current.smooth(raw, timestampMs)
-      lastRawRef.current = raw
+      const smoothed = smootherRef.current.smooth(detected.landmarks, timestampMs)
+      lastRawRef.current = detected.landmarks
       lastSmoothedRef.current = smoothed
-      const displayPts = useSmoothingRef.current ? smoothed : raw
-      drawOverlay(canvas, displayPts, faceMaskRef.current, showGuideRef.current)
+      lastWorldRef.current = detected.worldLandmarks
+      const displayPts = useSmoothingRef.current ? smoothed : detected.landmarks
+      drawCurrentOverlay(displayPts, false)
 
       let frameAdded = false
       let hitCap = false
-      const now = performance.now()
-      if (isRecordingRef.current || isScanningRef.current) {
+      if (isLiveFeed && isRecordingRef.current) {
         if (recordingStartMsRef.current === null) {
           recordingStartMsRef.current = timestampMs
         }
         const relMs = timestampMs - recordingStartMsRef.current
-        const result = appendRecordedFrame(recordedFramesRef.current, relMs, raw)
+        const result = appendRecordedFrame(
+          recordedFramesRef.current,
+          relMs,
+          detected.landmarks,
+          MAX_RECORDED_FRAMES,
+          detected.worldLandmarks,
+        )
         frameAdded = result.added
         hitCap = result.capped
-
-        if (frameAdded) {
-          const lHip = displayPts[POSE_LANDMARK.LEFT_HIP]
-          const rHip = displayPts[POSE_LANDMARK.RIGHT_HIP]
-          const hipY =
-            lHip && rHip ? (lHip.y + rHip.y) / 2 : (lHip?.y ?? rHip?.y ?? -1)
-          const isNewLow = hipY > peakHipYRef.current + 0.015
-          const shouldSeedSnap = !bestSnapshotRef.current && recordedFramesRef.current.length >= 6
-          if ((shouldSeedSnap || isNewLow) && now - lastSnapAtRef.current > 250) {
-            if (isNewLow) peakHipYRef.current = hipY
-            lastSnapAtRef.current = now
-            const mirror = modeRef.current === 'live' && facingModeRef.current === 'user'
-            const snap = captureSnapshotDataUrl(video, canvas, mirror)
-            if (snap) bestSnapshotRef.current = snap
-          }
+        if (frameAdded && !liveSnapRef.current && recordedFramesRef.current.length >= 10) {
+          liveSnapRef.current = captureLiveSnapshot(
+            video,
+            canvas,
+            facingModeRef.current === 'user',
+          )
         }
-
         if (hitCap) {
           setCaptureCapped(true)
-          if (isRecordingRef.current) {
-            finishRecording(true)
-          } else if (isScanningRef.current) {
-            video.pause()
-            cancelLoop()
-            setIsPlaying(false)
-            finishRecording(true)
-          }
+          finishLiveRecording(true)
         }
       }
 
-      if (now - lastUiTickRef.current > (isLiveFeed ? 150 : 60) || hitCap) {
+      const now = performance.now()
+      if (now - lastUiTickRef.current > (isLiveFeed ? 120 : 50) || hitCap) {
         lastUiTickRef.current = now
+        const aspectRatio = video.videoWidth / video.videoHeight
+        setInferenceMs(detected.inferenceMs)
+        setDelegateUsed(detected.delegate)
+        setGpuFailover(info.gpuFailover)
         setTrackingBadge(evaluateTrackingQuality(displayPts))
+        setLiveLandmarks(displayPts)
+        setLiveKinematics(
+          extractFrameKinematics(displayPts, timestampMs, {
+            aspectRatio,
+            cameraPlane: cameraPlaneRef.current,
+            horizonTiltDeg: horizonRef.current,
+            worldLandmarks: detected.worldLandmarks,
+          }),
+        )
         if (!isLiveFeed) {
           setCurrentTime(video.currentTime)
+          onPlaybackTimeRef.current?.(Math.max(0, video.currentTime - activeTrimStartSecRef.current))
         }
         if (frameAdded || hitCap) {
           setRecordedCount(recordedFramesRef.current.length)
         }
       }
     },
-    [cancelLoop, finishRecording],
+    [drawCurrentOverlay, finishLiveRecording],
   )
 
   const startLoop = useCallback(
@@ -531,14 +676,12 @@ export function CaptureStage({
       const rvfc = getRvfcApi(video)
       if (rvfc) {
         const tick: RvfcCallback = (now, metadata) => {
-          const tsMs =
-            isLiveFeed
-              ? now
-              : typeof metadata.mediaTime === 'number' && Number.isFinite(metadata.mediaTime)
-                ? metadata.mediaTime * 1000
-                : video.currentTime * 1000
+          const tsMs = isLiveFeed
+            ? now
+            : typeof metadata.mediaTime === 'number' && Number.isFinite(metadata.mediaTime)
+              ? metadata.mediaTime * 1000
+              : video.currentTime * 1000
           processFrame(tsMs, isLiveFeed)
-
           const active = isLiveFeed ? Boolean(streamRef.current) : !video.paused && !video.ended
           if (active) {
             loopHandleRef.current = { type: 'rvfc', id: rvfc.request(tick) }
@@ -549,7 +692,6 @@ export function CaptureStage({
         const tick = (now: number) => {
           const tsMs = isLiveFeed ? now : video.currentTime * 1000
           processFrame(tsMs, isLiveFeed)
-
           const active = isLiveFeed ? Boolean(streamRef.current) : !video.paused && !video.ended
           if (active) {
             loopHandleRef.current = { type: 'raf', id: requestAnimationFrame(tick) }
@@ -561,6 +703,32 @@ export function CaptureStage({
     [cancelLoop, processFrame],
   )
 
+  // Handle bidirectional external seek requests (e.g. clicking Recharts or a Rep row)
+  useEffect(() => {
+    if (!externalSeek) return
+    if (stageModeRef.current === 'replay' && referenceCapture && referenceCapture.frames.length > 0) {
+      cancelReplayLoop()
+      const idx = findNearestFrameIndex(referenceCapture.frames, externalSeek.timeSec * 1000)
+      renderReplayFrameAtIndex(referenceCapture, idx)
+      return
+    }
+    if (stageModeRef.current === 'video' && videoLoadedRef.current && videoRef.current) {
+      const video = videoRef.current
+      video.pause()
+      cancelLoop()
+      setIsPlaying(false)
+      const targetSec = Math.max(
+        0,
+        Math.min(video.duration || 0, activeTrimStartSecRef.current + externalSeek.timeSec),
+      )
+      void seekVideoDeterministic(video, targetSec, undefined, 1500).then(() => {
+        setCurrentTime(video.currentTime)
+        processFrame(video.currentTime * 1000, false)
+      })
+    }
+  }, [externalSeek, referenceCapture, cancelLoop, cancelReplayLoop, processFrame, renderReplayFrameAtIndex])
+
+  // Initialize / switch MediaPipe model
   useEffect(() => {
     let cancelled = false
     const tracker = trackerRef.current ?? new PitchFormPoseTracker()
@@ -575,12 +743,16 @@ export function CaptureStage({
         if (cancelled || !ready) return
         const info = tracker.getInfo()
         setModelStatus('ready')
-        setModelMeta(
-          `${info.quality.toUpperCase()} · ${info.delegate} · WASM:${info.wasmSource} · MODEL:${info.modelSource}`,
-        )
+        setDelegateUsed(info.delegate)
+        setGpuFailover(info.gpuFailover)
 
         const video = videoRef.current
-        if (modeRef.current === 'video' && videoLoadedRef.current && video && video.readyState >= 2) {
+        if (
+          stageModeRef.current === 'video' &&
+          videoLoadedRef.current &&
+          video &&
+          video.readyState >= 2
+        ) {
           smootherRef.current.reset()
           processFrame(video.currentTime * 1000, false)
         }
@@ -596,14 +768,30 @@ export function CaptureStage({
     }
   }, [modelQuality, modelReloadNonce, processFrame])
 
+  // Redraw overlay immediately on visual toggle or protractor updates
   useEffect(() => {
-    renderCached()
-  }, [useSmoothing, faceMask, showGuide, renderCached])
+    const pts = useSmoothing ? lastSmoothedRef.current : lastRawRef.current
+    drawCurrentOverlay(pts, stageMode === 'replay')
+  }, [
+    useSmoothing,
+    faceMask,
+    showGuide,
+    showPlumbLine,
+    showAngleArcs,
+    protractorPoints,
+    cameraPlane,
+    stageMode,
+    drawCurrentOverlay,
+  ])
 
+  // Full cleanup on unmount
   useEffect(() => {
     return () => {
       cameraReqIdRef.current += 1
+      cancelCountdown()
       cancelLoop()
+      cancelReplayLoop()
+      extractAbortRef.current?.abort()
       stopStream()
       if (objectUrlRef.current) {
         URL.revokeObjectURL(objectUrlRef.current)
@@ -612,25 +800,26 @@ export function CaptureStage({
       trackerRef.current?.close()
       trackerRef.current = null
     }
-  }, [cancelLoop, stopStream])
+  }, [cancelCountdown, cancelLoop, cancelReplayLoop, stopStream])
 
   const startCamera = useCallback(
     async (requestedFacing: 'user' | 'environment' = facingMode) => {
       const reqId = ++cameraReqIdRef.current
       setErrorMsg(null)
-      finishRecording()
+      cancelCountdown()
+      cancelReplayLoop()
+      extractAbortRef.current?.abort()
+      setIsExtracting(false)
+      finishLiveRecording()
       clearCapture()
       cancelLoop()
       stopStream()
       smootherRef.current.reset()
 
       if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
-        setErrorMsg(
-          'Camera API is unavailable here. Use localhost/HTTPS or upload a recorded video clip.',
-        )
+        setErrorMsg('Camera API unavailable here. Use localhost/HTTPS or upload a recorded clip.')
         return
       }
-
       const video = videoRef.current
       if (!video) return
 
@@ -643,14 +832,10 @@ export function CaptureStage({
           },
           audio: false,
         })
-
         if (reqId !== cameraReqIdRef.current) {
-          for (const track of stream.getTracks()) {
-            track.stop()
-          }
+          for (const track of stream.getTracks()) track.stop()
           return
         }
-
         if (objectUrlRef.current) {
           URL.revokeObjectURL(objectUrlRef.current)
           objectUrlRef.current = null
@@ -661,13 +846,13 @@ export function CaptureStage({
         video.removeAttribute('src')
         video.defaultPlaybackRate = 1
         video.playbackRate = 1
-        setPlaybackRate(1)
-        setMode('live')
+        setStageMode('live')
         onModeChangeRef.current?.('live')
         setVideoLoaded(false)
         setVideoName(null)
         setDuration(0)
         setCurrentTime(0)
+        setProtractorPoints([])
 
         await video.play()
         if (reqId !== cameraReqIdRef.current) {
@@ -680,86 +865,98 @@ export function CaptureStage({
       } catch (err) {
         if (reqId !== cameraReqIdRef.current) return
         stopStream()
-        setErrorMsg(
-          err instanceof Error
-            ? `Camera error: ${err.message}`
-            : 'Unable to access camera. Check browser permissions.',
-        )
+        setErrorMsg(err instanceof Error ? `Camera error: ${err.message}` : 'Camera access denied.')
       }
     },
-    [cancelLoop, clearCapture, facingMode, finishRecording, startLoop, stopStream],
+    [
+      cancelCountdown,
+      cancelLoop,
+      cancelReplayLoop,
+      clearCapture,
+      facingMode,
+      finishLiveRecording,
+      startLoop,
+      stopStream,
+    ],
   )
 
   const stopCamera = useCallback(() => {
     cameraReqIdRef.current += 1
-    finishRecording()
+    cancelCountdown()
+    finishLiveRecording()
     cancelLoop()
     stopStream()
-    const video = videoRef.current
-    if (video) {
-      video.srcObject = null
-    }
+    if (videoRef.current) videoRef.current.srcObject = null
     setIsPlaying(false)
     lastRawRef.current = null
     lastSmoothedRef.current = null
-    if (canvasRef.current) {
-      drawOverlay(canvasRef.current, null, faceMaskRef.current, showGuideRef.current)
-    }
-    setTrackingBadge({
-      quality: 'warn',
-      avgVisibility: 0,
-      minVisibility: 0,
-      message: 'Camera paused',
-    })
-  }, [cancelLoop, finishRecording, stopStream])
+    lastWorldRef.current = null
+    setLiveKinematics(null)
+    setLiveLandmarks(null)
+    drawCurrentOverlay(null, false)
+    setTrackingBadge(IDLE_ASSESSMENT)
+  }, [cancelCountdown, cancelLoop, drawCurrentOverlay, finishLiveRecording, stopStream])
 
   const loadVideoFile = useCallback(
     (file: File) => {
       if (!isSupportedVideoFile(file.name, file.type)) {
-        setErrorMsg('Please choose a video file (.mp4, .mov, .webm, .mkv, or .m4v).')
+        setErrorMsg('Select a supported video file (.mp4, .mov, .webm, .mkv, or .m4v).')
         return
       }
-
       cameraReqIdRef.current += 1
       setErrorMsg(null)
-      finishRecording()
+      cancelCountdown()
+      cancelReplayLoop()
+      extractAbortRef.current?.abort()
+      setIsExtracting(false)
+      finishLiveRecording()
       clearCapture()
       cancelLoop()
       stopStream()
       smootherRef.current.reset()
       lastRawRef.current = null
       lastSmoothedRef.current = null
+      lastWorldRef.current = null
+      activeTrimStartSecRef.current = 0
 
-      if (objectUrlRef.current) {
-        URL.revokeObjectURL(objectUrlRef.current)
-      }
+      if (objectUrlRef.current) URL.revokeObjectURL(objectUrlRef.current)
       const url = URL.createObjectURL(file)
       objectUrlRef.current = url
 
       const video = videoRef.current
       if (!video) return
-
       video.srcObject = null
       video.defaultPlaybackRate = playbackRate
       video.src = url
       video.load()
 
-      setMode('video')
+      setStageMode('video')
       onModeChangeRef.current?.('video')
       setVideoName(file.name)
       setVideoLoaded(true)
       setIsPlaying(false)
       setCurrentTime(0)
       setDuration(0)
+      setTrimInSec(null)
+      setTrimOutSec(null)
+      setProtractorPoints([])
+      setModelQuality('heavy')
       setTrackingBadge({
         quality: 'warn',
         avgVisibility: 0,
         minVisibility: 0,
-        message: 'Clip loaded — press Play, Scan Clip, or step frames',
+        message: 'Clip loaded - optionally trim [In/Out], then run 0-Drop Extract',
       })
-      setModelQuality('heavy')
     },
-    [cancelLoop, clearCapture, finishRecording, playbackRate, stopStream],
+    [
+      cancelCountdown,
+      cancelLoop,
+      cancelReplayLoop,
+      clearCapture,
+      finishLiveRecording,
+      playbackRate,
+      stopStream,
+    ],
   )
 
   const handleUploadChange = (event: ChangeEvent<HTMLInputElement>) => {
@@ -787,8 +984,12 @@ export function CaptureStage({
   }
 
   const togglePlayPause = useCallback(async () => {
+    if (stageMode === 'replay' && referenceCapture) {
+      setReplayPlaying((p) => !p)
+      return
+    }
     const video = videoRef.current
-    if (!video || !videoLoaded || mode !== 'video') return
+    if (!video || !videoLoaded || stageMode !== 'video' || isExtracting) return
     if (video.paused || video.ended) {
       if (video.ended || (duration > 0 && video.currentTime >= duration - 0.005)) {
         video.currentTime = 0
@@ -806,29 +1007,37 @@ export function CaptureStage({
       video.pause()
       cancelLoop()
       setIsPlaying(false)
-      if (isScanningRef.current) {
-        finishRecording()
-      }
       processFrame(video.currentTime * 1000, false)
     }
-  }, [cancelLoop, duration, finishRecording, mode, playbackRate, processFrame, startLoop, videoLoaded])
+  }, [
+    cancelLoop,
+    duration,
+    isExtracting,
+    playbackRate,
+    processFrame,
+    referenceCapture,
+    stageMode,
+    startLoop,
+    videoLoaded,
+  ])
 
   const changeRate = (rate: number) => {
     setPlaybackRate(rate)
-    const video = videoRef.current
-    if (video && mode === 'video') {
-      video.defaultPlaybackRate = rate
-      video.playbackRate = rate
+    if (videoRef.current && stageMode === 'video') {
+      videoRef.current.defaultPlaybackRate = rate
+      videoRef.current.playbackRate = rate
     }
   }
 
   const stepFrame = useCallback(
     (direction: -1 | 1) => {
-      const video = videoRef.current
-      if (!video || !videoLoaded || mode !== 'video') return
-      if (isScanningRef.current) {
-        finishRecording()
+      if (stageMode === 'replay' && referenceCapture) {
+        cancelReplayLoop()
+        renderReplayFrameAtIndex(referenceCapture, replayFrameIdxRef.current + direction)
+        return
       }
+      const video = videoRef.current
+      if (!video || !videoLoaded || stageMode !== 'video' || isExtracting) return
       video.pause()
       cancelLoop()
       setIsPlaying(false)
@@ -836,66 +1045,207 @@ export function CaptureStage({
       video.currentTime = next
       setCurrentTime(next)
     },
-    [cancelLoop, finishRecording, mode, recordedFps, videoLoaded],
+    [
+      cancelLoop,
+      cancelReplayLoop,
+      isExtracting,
+      recordedFps,
+      referenceCapture,
+      renderReplayFrameAtIndex,
+      stageMode,
+      videoLoaded,
+    ],
   )
 
   const handleScrub = (event: ChangeEvent<HTMLInputElement>) => {
-    const video = videoRef.current
-    if (!video || !videoLoaded || mode !== 'video') return
-    if (isScanningRef.current) {
-      finishRecording()
+    const target = Number(event.target.value)
+    if (stageMode === 'replay' && referenceCapture) {
+      cancelReplayLoop()
+      const idx = findNearestFrameIndex(referenceCapture.frames, target * 1000)
+      renderReplayFrameAtIndex(referenceCapture, idx)
+      return
     }
+    const video = videoRef.current
+    if (!video || !videoLoaded || stageMode !== 'video' || isExtracting) return
     video.pause()
     cancelLoop()
     setIsPlaying(false)
-    const target = Number(event.target.value)
     video.currentTime = target
     setCurrentTime(target)
   }
 
+  const startLiveRecordingImmediate = useCallback(() => {
+    clearCapture()
+    recordingStartMsRef.current = null
+    isRecordingRef.current = true
+    setIsRecording(true)
+    playCountdownTone(980, 140)
+  }, [clearCapture])
+
   const toggleLiveRecording = () => {
     if (!cameraActive) return
-    if (isRecordingRef.current) {
-      finishRecording()
-    } else {
-      clearCapture()
-      recordingStartMsRef.current = null
-      isRecordingRef.current = true
-      setIsRecording(true)
+    if (countdownRemaining !== null) {
+      cancelCountdown()
+      return
     }
+    if (isRecordingRef.current) {
+      finishLiveRecording()
+      return
+    }
+    if (countdownSec <= 0) {
+      startLiveRecordingImmediate()
+      return
+    }
+
+    let remaining = countdownSec
+    setCountdownRemaining(remaining)
+    playCountdownTone(620, 80)
+    countdownTimerRef.current = window.setInterval(() => {
+      remaining -= 1
+      if (remaining <= 0) {
+        cancelCountdown()
+        startLiveRecordingImmediate()
+      } else {
+        setCountdownRemaining(remaining)
+        playCountdownTone(620, 80)
+      }
+    }, 1000)
   }
 
-  const startClipScan = async () => {
+  const runDeterministicExtraction = async () => {
     const video = videoRef.current
-    if (!video || !videoLoaded || mode !== 'video' || modelStatus !== 'ready') return
-    if (isScanningRef.current) {
-      video.pause()
-      cancelLoop()
-      setIsPlaying(false)
-      finishRecording()
+    const tracker = trackerRef.current
+    if (!video || !tracker || !videoLoaded || stageMode !== 'video' || modelStatus !== 'ready') {
+      return
+    }
+    if (isExtracting) {
+      extractAbortRef.current?.abort()
       return
     }
 
     clearCapture()
     cancelLoop()
-    smootherRef.current.reset()
-    recordingStartMsRef.current = null
-    isScanningRef.current = true
-    setIsScanning(true)
+    video.pause()
+    setIsPlaying(false)
+    setErrorMsg(null)
 
-    video.currentTime = 0
-    video.defaultPlaybackRate = playbackRate
-    video.playbackRate = playbackRate
+    const controller = new AbortController()
+    extractAbortRef.current = controller
+    setIsExtracting(true)
+    setExtractPct(0)
+    setExtractStatusText('Initializing deterministic 0-drop extractor...')
+
+    const bounds = buildTrimBounds(trimInSec, trimOutSec, video.duration)
+    activeTrimStartSecRef.current = bounds.startSec
 
     try {
-      await video.play()
-      setIsPlaying(true)
-      startLoop(false)
+      const result = await extractClipDeterministic({
+        video,
+        tracker,
+        targetFps: recordedFps,
+        trimStartSec: bounds.startSec,
+        trimEndSec: bounds.endSec,
+        signal: controller.signal,
+        onProgress: (prog) => {
+          setExtractPct(prog.progressPct)
+          setCurrentTime(prog.currentTimeSec)
+          setRecordedCount(prog.detectedCount)
+          setInferenceMs(prog.meanInferenceMs)
+          setExtractStatusText(
+            `Frame ${prog.currentIndex} / ${prog.totalFrames} (${prog.progressPct}%) · ${prog.meanInferenceMs.toFixed(0)} ms/f`,
+          )
+          if (prog.latestLandmarks) {
+            lastRawRef.current = prog.latestLandmarks
+            lastSmoothedRef.current = prog.latestLandmarks
+            drawCurrentOverlay(prog.latestLandmarks, false)
+          }
+        },
+      })
+
+      if (result.aborted) {
+        setExtractStatusText('Extraction canceled.')
+        return
+      }
+
+      if (result.frames.length === 0) {
+        setErrorMsg('No pose landmarks detected across the selected clip window.')
+        return
+      }
+
+      const aspectRatio =
+        video.videoWidth > 0 && video.videoHeight > 0 ? video.videoWidth / video.videoHeight : 16 / 9
+      const durationSec =
+        result.frames.length > 1
+          ? (result.frames[result.frames.length - 1].timestampMs - result.frames[0].timestampMs) /
+            1000
+          : 0
+
+      setExtractStatusText('Capturing per-rep peak-load snapshots...')
+      const previewAnalysis = analyzeSession({
+        frames: result.frames,
+        drill: drillRef.current.id,
+        mode: 'video',
+        cameraPlane: cameraPlaneRef.current,
+        recordedFps: result.telemetry.effectiveFps,
+        modelQuality: modelQualityRef.current,
+        aspectRatio,
+        horizonTiltDeg: horizonRef.current,
+      })
+
+      const repSnapshots = await captureRepPeakSnapshots({
+        video,
+        frames: result.frames,
+        repDetails: previewAnalysis.repDetails,
+        trimStartSec: result.telemetry.trimStartSec,
+        cameraPlane: cameraPlaneRef.current,
+        faceMask: faceMaskRef.current,
+        showPlumbLine: showPlumbRef.current,
+        showAngleArcs: showArcsRef.current,
+      })
+
+      const session: RawCaptureSession = {
+        schemaVersion: '1.0-capture',
+        createdAtIso: new Date().toISOString(),
+        drill: drillRef.current.id,
+        mode: 'video',
+        cameraPlane: cameraPlaneRef.current,
+        recordedFps: result.telemetry.effectiveFps,
+        modelQuality: modelQualityRef.current,
+        aspectRatio,
+        frameCount: result.frames.length,
+        durationSec,
+        capped: result.capped,
+        snapshotDataUrl: repSnapshots[0]?.dataUrl,
+        repSnapshots,
+        telemetry: result.telemetry,
+        frames: result.frames,
+      }
+
+      setCaptureCapped(result.capped)
+      setLatestCapture(session)
+      onCaptureReadyRef.current?.(session)
     } catch (err) {
-      isScanningRef.current = false
-      setIsScanning(false)
-      setErrorMsg(err instanceof Error ? `Scan failed to start: ${err.message}` : 'Playback error.')
+      setErrorMsg(err instanceof Error ? `Extraction failed: ${err.message}` : 'Extraction error.')
+    } finally {
+      setIsExtracting(false)
+      extractAbortRef.current = null
     }
+  }
+
+  const handleStageCanvasClick = (event: MouseEvent<HTMLDivElement>) => {
+    if (!protractorEnabled) return
+    const canvas = canvasRef.current
+    if (!canvas) return
+    const rect = canvas.getBoundingClientRect()
+    if (rect.width <= 0 || rect.height <= 0) return
+
+    let nx = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width))
+    const ny = Math.max(0, Math.min(1, (event.clientY - rect.top) / rect.height))
+    if (stageMode === 'live' && facingMode === 'user') {
+      nx = 1 - nx
+    }
+
+    setProtractorPoints((prev) => (prev.length >= 3 ? [{ x: nx, y: ny }] : [...prev, { x: nx, y: ny }]))
   }
 
   const downloadCaptureJson = () => {
@@ -911,10 +1261,11 @@ export function CaptureStage({
     setTimeout(() => URL.revokeObjectURL(url), 1000)
   }
 
+  // Keyboard shortcuts for clip & replay inspection
   useEffect(() => {
-    if (mode !== 'video' || !videoLoaded) return
+    if ((stageMode !== 'video' || !videoLoaded) && stageMode !== 'replay') return
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.ctrlKey || event.metaKey || event.altKey) return
+      if (event.ctrlKey || event.metaKey || event.altKey || isExtracting) return
       const target = event.target instanceof HTMLElement ? event.target : null
       if (
         target &&
@@ -935,42 +1286,47 @@ export function CaptureStage({
       } else if (event.key === 'ArrowRight') {
         event.preventDefault()
         stepFrame(1)
+      } else if (event.key === '[' && stageMode === 'video') {
+        setTrimInSec(videoRef.current?.currentTime ?? 0)
+      } else if (event.key === ']' && stageMode === 'video') {
+        setTrimOutSec(videoRef.current?.currentTime ?? duration)
       }
     }
     window.addEventListener('keydown', handleKeyDown)
     return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [mode, videoLoaded, stepFrame, togglePlayPause])
+  }, [stageMode, videoLoaded, isExtracting, duration, stepFrame, togglePlayPause])
 
-  const hasMedia = cameraActive || videoLoaded
+  const hasMedia = cameraActive || videoLoaded || stageMode === 'replay'
   const safeDuration = Number.isFinite(duration) && duration > 0 ? duration : 0
   const aspect = videoDims.w > 0 && videoDims.h > 0 ? videoDims.w / videoDims.h : 16 / 9
   const viewportStyle: CSSProperties = hasMedia
     ? {
         aspectRatio: `${videoDims.w} / ${videoDims.h}`,
-        maxWidth: `min(100%, calc(68vh * ${aspect}))`,
+        maxWidth: `min(100%, calc(64vh * ${aspect}))`,
       }
-    : {
-        aspectRatio: '16 / 9',
-      }
+    : { aspectRatio: '16 / 9' }
 
-  const badgeColors: Record<TrackingQuality, string> = {
-    good: 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300',
-    warn: 'border-amber-500/40 bg-amber-500/10 text-amber-300',
-    poor: 'border-rose-500/40 bg-rose-500/10 text-rose-300',
-  }
+  const protractorAngle =
+    protractorPoints.length === 3
+      ? computeProtractorAngleDeg(protractorPoints[0], protractorPoints[1], protractorPoints[2], aspect)
+      : null
+
+  const trimBounds = buildTrimBounds(trimInSec, trimOutSec, safeDuration)
+  const isPlayingAny = stageMode === 'replay' ? replayPlaying : isPlaying
 
   return (
-    <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-zinc-800/80 bg-surface p-3">
-        <div className="flex flex-wrap items-center gap-2">
+    <div className="space-y-3">
+      {/* Studio Instrument Toolbar */}
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-hairline bg-surface p-2.5">
+        <div className="flex flex-wrap items-center gap-1.5">
           {!cameraActive ? (
             <button
               type="button"
               onClick={() => void startCamera(facingMode)}
-              disabled={modelStatus === 'loading'}
-              className="inline-flex items-center gap-2 rounded-xl bg-accent-orange px-4 py-2 text-sm font-semibold text-zinc-950 transition hover:bg-[#ff7f47] disabled:opacity-50"
+              disabled={modelStatus === 'loading' || isExtracting}
+              className="inline-flex items-center gap-1.5 rounded-md bg-accent-orange px-3 py-1.5 text-xs font-semibold text-zinc-950 transition hover:bg-[#ff703d] disabled:opacity-50"
             >
-              <Camera className="h-4 w-4" />
+              <Camera className="h-3.5 w-3.5" />
               Live Camera
             </button>
           ) : (
@@ -978,27 +1334,48 @@ export function CaptureStage({
               <button
                 type="button"
                 onClick={stopCamera}
-                className="inline-flex items-center gap-2 rounded-xl border border-zinc-700 bg-zinc-900 px-3.5 py-2 text-sm font-medium text-zinc-100 transition hover:border-zinc-500"
+                className="inline-flex items-center gap-1.5 rounded-md border border-hairline-strong bg-surface-raised px-3 py-1.5 text-xs font-medium text-zinc-200 transition hover:border-zinc-500"
               >
-                <CameraOff className="h-4 w-4" />
+                <CameraOff className="h-3.5 w-3.5" />
                 Stop
               </button>
               <button
                 type="button"
                 onClick={toggleLiveRecording}
-                className={`inline-flex items-center gap-2 rounded-xl border px-3.5 py-2 text-sm font-semibold transition ${
-                  isRecording
-                    ? 'border-rose-500/60 bg-rose-500/20 text-rose-200 hover:bg-rose-500/30'
-                    : 'border-accent-orange/50 bg-accent-orange/15 text-orange-200 hover:bg-accent-orange/25'
+                className={`inline-flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs font-semibold transition ${
+                  isRecording || countdownRemaining !== null
+                    ? 'border-rose-500/60 bg-rose-500/15 text-rose-200'
+                    : 'border-accent-orange/60 bg-accent-orange/15 text-orange-200 hover:bg-accent-orange/25'
                 }`}
               >
                 {isRecording ? (
-                  <Square className="h-3.5 w-3.5 fill-current" />
+                  <Square className="h-3 w-3 fill-current" />
                 ) : (
-                  <Circle className="h-3.5 w-3.5 fill-current" />
+                  <Circle className="h-3 w-3 fill-current" />
                 )}
-                {isRecording ? `Stop & Analyze (${recordedCount})` : 'Record & Analyze'}
+                {countdownRemaining !== null
+                  ? `Cancel (${countdownRemaining}s)`
+                  : isRecording
+                    ? `Stop & Analyze (${recordedCount})`
+                    : 'Record Rep'}
               </button>
+              <div className="inline-flex items-center rounded-md border border-hairline bg-obsidian p-0.5 text-[11px]">
+                <Timer className="mx-1.5 h-3 w-3 text-zinc-500" />
+                {COUNTDOWN_OPTIONS.map((sec) => (
+                  <button
+                    key={sec}
+                    type="button"
+                    onClick={() => setCountdownSec(sec)}
+                    className={`rounded px-1.5 py-0.5 font-mono transition ${
+                      countdownSec === sec
+                        ? 'bg-surface-raised text-zinc-100'
+                        : 'text-zinc-500 hover:text-zinc-300'
+                    }`}
+                  >
+                    {sec}s
+                  </button>
+                ))}
+              </div>
               <button
                 type="button"
                 onClick={() => {
@@ -1006,9 +1383,9 @@ export function CaptureStage({
                   setFacingMode(next)
                   void startCamera(next)
                 }}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-zinc-200 transition hover:border-zinc-500"
+                className="inline-flex items-center gap-1 rounded-md border border-hairline bg-surface-raised px-2.5 py-1.5 text-xs text-zinc-300 transition hover:border-hairline-strong"
               >
-                <RefreshCw className="h-4 w-4" />
+                <RefreshCw className="h-3.5 w-3.5" />
                 Flip
               </button>
             </>
@@ -1017,10 +1394,10 @@ export function CaptureStage({
           <button
             type="button"
             onClick={() => fileInputRef.current?.click()}
-            disabled={modelStatus === 'loading'}
-            className="inline-flex items-center gap-2 rounded-xl border border-accent-purple/50 bg-accent-purple/15 px-4 py-2 text-sm font-semibold text-purple-200 transition hover:bg-accent-purple/25 disabled:opacity-50"
+            disabled={modelStatus === 'loading' || isExtracting}
+            className="inline-flex items-center gap-1.5 rounded-md border border-hairline-strong bg-surface-raised px-3 py-1.5 text-xs font-medium text-zinc-100 transition hover:border-zinc-400 disabled:opacity-50"
           >
-            <Upload className="h-4 w-4" />
+            <Upload className="h-3.5 w-3.5 text-accent-purple" />
             Upload Video / Slow-Mo
           </button>
           <input
@@ -1032,88 +1409,101 @@ export function CaptureStage({
           />
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        {/* Overlay & Model Switches */}
+        <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
           <button
             type="button"
+            disabled={isExtracting}
             onClick={() => setModelQuality((q) => (q === 'full' ? 'heavy' : 'full'))}
-            className="rounded-lg border border-zinc-700 bg-surface-raised px-2.5 py-1.5 text-xs font-medium text-zinc-200 transition hover:border-zinc-500"
+            className="rounded-md border border-hairline bg-obsidian px-2.5 py-1.5 font-mono text-zinc-300 transition hover:border-hairline-strong disabled:opacity-50"
           >
-            Model: <span className="text-accent-orange">{modelQuality.toUpperCase()}</span>
+            MODEL: <span className="text-accent-orange">{modelQuality.toUpperCase()}</span>
           </button>
           <button
             type="button"
             onClick={() => setUseSmoothing((s) => !s)}
-            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition ${
+            className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1.5 font-medium transition ${
               useSmoothing
-                ? 'border-accent-purple/50 bg-accent-purple/15 text-purple-200'
-                : 'border-zinc-700 bg-surface-raised text-zinc-400'
+                ? 'border-hairline-strong bg-surface-raised text-zinc-100'
+                : 'border-hairline bg-obsidian text-zinc-500'
             }`}
           >
-            <Activity className="h-3.5 w-3.5" />
-            {useSmoothing ? '1€ Filtered' : 'Raw Joints'}
+            <Activity className="h-3 w-3 text-accent-purple" />
+            {useSmoothing ? '1E Filter' : 'Raw'}
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowPlumbLine((p) => !p)}
+            className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1.5 font-medium transition ${
+              showPlumbLine
+                ? 'border-hairline-strong bg-surface-raised text-zinc-100'
+                : 'border-hairline bg-obsidian text-zinc-500'
+            }`}
+          >
+            <Crosshair className="h-3 w-3" />
+            Plumb
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowAngleArcs((a) => !a)}
+            className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1.5 font-medium transition ${
+              showAngleArcs
+                ? 'border-hairline-strong bg-surface-raised text-zinc-100'
+                : 'border-hairline bg-obsidian text-zinc-500'
+            }`}
+          >
+            <Compass className="h-3 w-3" />
+            Arcs
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setProtractorEnabled((p) => !p)
+              setProtractorPoints([])
+            }}
+            className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1.5 font-medium transition ${
+              protractorEnabled
+                ? 'border-sky-500/60 bg-sky-500/15 text-sky-200'
+                : 'border-hairline bg-obsidian text-zinc-400 hover:text-zinc-200'
+            }`}
+          >
+            Protractor
           </button>
           <button
             type="button"
             onClick={() => setShowGuide((g) => !g)}
-            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition ${
+            className={`inline-flex items-center gap-1 rounded-md border px-2 py-1.5 font-medium transition ${
               showGuide
-                ? 'border-zinc-600 bg-surface-raised text-zinc-100'
-                : 'border-zinc-800 bg-surface-raised text-zinc-500'
+                ? 'border-hairline-strong bg-surface-raised text-zinc-200'
+                : 'border-hairline bg-obsidian text-zinc-500'
             }`}
           >
-            <Frame className="h-3.5 w-3.5" />
-            Guide
+            <Frame className="h-3 w-3" />
           </button>
           <button
             type="button"
             onClick={() => setFaceMask((f) => !f)}
-            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition ${
+            title="Toggle Face Privacy Mask"
+            className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1.5 font-medium transition ${
               faceMask
-                ? 'border-accent-orange/50 bg-accent-orange/15 text-orange-200'
-                : 'border-zinc-700 bg-surface-raised text-zinc-400'
+                ? 'border-accent-orange/50 bg-accent-orange/10 text-orange-200'
+                : 'border-hairline bg-obsidian text-zinc-500'
             }`}
           >
-            <EyeOff className="h-3.5 w-3.5" />
-            Privacy Mask
+            <EyeOff className="h-3 w-3" />
+            Mask
           </button>
         </div>
       </div>
 
-      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-        <div className="flex flex-wrap items-center gap-2">
-          <span
-            className={`inline-flex items-center gap-2 rounded-full border px-3 py-1 font-medium ${badgeColors[trackingBadge.quality]}`}
-          >
-            <span className="h-1.5 w-1.5 rounded-full bg-current" />
-            {trackingBadge.message}
-            {trackingBadge.avgVisibility > 0 && (
-              <span className="opacity-75">
-                ({Math.round(trackingBadge.avgVisibility * 100)}%)
-              </span>
-            )}
-          </span>
-          <span className="rounded-full border border-zinc-800 bg-surface px-3 py-1 text-zinc-400">
-            {modelStatus === 'loading'
-              ? `Loading ${modelQuality.toUpperCase()} model...`
-              : modelStatus === 'error'
-                ? 'Model load failed'
-                : modelMeta}
-          </span>
-        </div>
-
-        <span className="text-zinc-500">
-          {drill.framingHint} ({cameraPlane} view · {drill.recommendedFps})
-        </span>
-      </div>
-
       {errorMsg && (
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-2.5 text-sm text-rose-200">
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3.5 py-2 text-xs text-rose-200">
           <span>{errorMsg}</span>
           {modelStatus === 'error' && (
             <button
               type="button"
               onClick={() => setModelReloadNonce((n) => n + 1)}
-              className="rounded-lg border border-rose-400/50 bg-rose-500/20 px-3 py-1 text-xs font-semibold text-rose-100 hover:bg-rose-500/30"
+              className="rounded border border-rose-400/50 bg-rose-500/20 px-2.5 py-1 font-semibold text-rose-100"
             >
               Retry Model
             </button>
@@ -1121,237 +1511,376 @@ export function CaptureStage({
         </div>
       )}
 
-      <div
-        onDragOver={handleDragOver}
-        onDragLeave={handleDragLeave}
-        onDrop={handleDrop}
-        className={`relative overflow-hidden rounded-2xl border bg-black transition ${
-          isDragging ? 'border-accent-purple ring-2 ring-accent-purple/40' : 'border-zinc-800'
-        }`}
-      >
-        <div className="relative mx-auto w-full" style={viewportStyle}>
-          <video
-            ref={videoRef}
-            playsInline
-            muted
-            onLoadedMetadata={(e) => {
-              const v = e.currentTarget
-              if (Number.isFinite(v.duration) && v.duration > 0) {
-                setDuration(v.duration)
-              }
-              if (v.videoWidth > 0 && v.videoHeight > 0) {
-                videoDimsRef.current = { w: v.videoWidth, h: v.videoHeight }
-                setVideoDims({ w: v.videoWidth, h: v.videoHeight })
-              }
-              if (modeRef.current === 'video') {
-                v.playbackRate = playbackRate
-              }
-            }}
-            onLoadedData={(e) => {
-              if (modeRef.current === 'video') {
-                processFrame(e.currentTarget.currentTime * 1000, false)
-              }
-            }}
-            onSeeked={(e) => {
-              if (modeRef.current === 'video') {
-                processFrame(e.currentTarget.currentTime * 1000, false)
-              }
-            }}
-            onEnded={() => {
-              cancelLoop()
-              setIsPlaying(false)
-              if (isScanningRef.current) {
-                finishRecording()
-              }
-            }}
-            className={`absolute inset-0 h-full w-full object-contain ${
-              mode === 'live' && facingMode === 'user' ? '-scale-x-100' : ''
+      {/* Split Desktop Studio Layout: Unified Stage (Left) + Live Telemetry Rail (Right) */}
+      <div className="grid gap-3 lg:grid-cols-[minmax(0,1fr)_272px]">
+        <div className="space-y-3">
+          {/* Unified Viewport */}
+          <div
+            onDragOver={handleDragOver}
+            onDragLeave={handleDragLeave}
+            onDrop={handleDrop}
+            onClick={handleStageCanvasClick}
+            className={`relative overflow-hidden rounded-lg border bg-[#050608] transition ${
+              isDragging
+                ? 'border-accent-orange ring-1 ring-accent-orange'
+                : protractorEnabled
+                  ? 'cursor-crosshair border-sky-500/60'
+                  : 'border-hairline'
             }`}
-          />
-          <canvas
-            ref={canvasRef}
-            className={`pointer-events-none absolute inset-0 h-full w-full object-contain ${
-              mode === 'live' && facingMode === 'user' ? '-scale-x-100' : ''
-            }`}
-          />
-
-          {hasMedia && (
-            <div className="pointer-events-none absolute bottom-3 left-3 flex flex-wrap items-center gap-3 rounded-lg bg-obsidian/80 px-2.5 py-1 text-[11px] font-medium backdrop-blur">
-              <span className="inline-flex items-center gap-1.5 text-purple-300">
-                <span className="h-2 w-2 rounded-full bg-accent-purple" /> Left Leg
-              </span>
-              <span className="inline-flex items-center gap-1.5 text-orange-300">
-                <span className="h-2 w-2 rounded-full bg-accent-orange" /> Right Leg
-              </span>
-            </div>
-          )}
-
-          {(isRecording || isScanning) && (
-            <div className="pointer-events-none absolute right-3 top-3 inline-flex items-center gap-2 rounded-full border border-rose-500/50 bg-obsidian/85 px-3 py-1 text-[11px] font-semibold text-rose-300 backdrop-blur">
-              <span className="h-2 w-2 animate-pulse rounded-full bg-rose-500" />
-              {isScanning ? 'SCANNING' : 'REC'} · {recordedCount} frames
-            </div>
-          )}
-
-          {!hasMedia && (
-            <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-surface/95 px-6 text-center">
-              <div className="rounded-2xl border border-zinc-800 bg-surface-raised p-3 text-accent-orange">
-                <Activity className="h-6 w-6" />
-              </div>
-              <div>
-                <p className="text-base font-semibold text-zinc-100">{drill.label}</p>
-                <p className="mt-1 max-w-md text-sm text-zinc-400">
-                  Start your live camera and hit Record & Analyze, drop a 60–240 fps clip here, or
-                  load one of the instant Demo Sessions above.
-                </p>
-              </div>
-            </div>
-          )}
-        </div>
-      </div>
-
-      {mode === 'video' && videoLoaded && (
-        <div className="space-y-3 rounded-2xl border border-zinc-800/80 bg-surface p-3.5">
-          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-zinc-400">
-            <span className="truncate font-medium text-zinc-200">{videoName}</span>
-            <span>
-              Tip: upload original iPhone Slo-Mo clips · Space (play), ←/→ (step frame)
-            </span>
-          </div>
-
-          <input
-            type="range"
-            min={0}
-            max={safeDuration || 1}
-            step={1 / recordedFps}
-            value={Math.min(currentTime, safeDuration || 1)}
-            disabled={safeDuration <= 0}
-            onChange={handleScrub}
-            className="w-full accent-accent-orange disabled:opacity-40"
-          />
-
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex flex-wrap items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => stepFrame(-1)}
-                title="Previous frame (Left Arrow)"
-                className="rounded-lg border border-zinc-700 bg-surface-raised p-2 text-zinc-200 transition hover:border-zinc-500"
-              >
-                <SkipBack className="h-4 w-4" />
-              </button>
-              <button
-                type="button"
-                onClick={() => void togglePlayPause()}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-accent-orange px-3.5 py-2 text-xs font-semibold text-zinc-950 transition hover:bg-[#ff7f47]"
-              >
-                {isPlaying ? <Pause className="h-4 w-4" /> : <Play className="h-4 w-4" />}
-                {isPlaying ? 'Pause' : 'Play'}
-              </button>
-              <button
-                type="button"
-                onClick={() => stepFrame(1)}
-                title="Next frame (Right Arrow)"
-                className="rounded-lg border border-zinc-700 bg-surface-raised p-2 text-zinc-200 transition hover:border-zinc-500"
-              >
-                <SkipForward className="h-4 w-4" />
-              </button>
-              <button
-                type="button"
-                onClick={() => void startClipScan()}
-                disabled={modelStatus !== 'ready'}
-                className={`ml-1 inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-semibold transition disabled:opacity-50 ${
-                  isScanning
-                    ? 'border-rose-500/60 bg-rose-500/20 text-rose-200'
-                    : 'border-accent-purple/50 bg-accent-purple/15 text-purple-200 hover:bg-accent-purple/25'
+          >
+            <div className="relative mx-auto w-full" style={viewportStyle}>
+              <video
+                ref={videoRef}
+                playsInline
+                muted
+                onLoadedMetadata={(e) => {
+                  const v = e.currentTarget
+                  if (Number.isFinite(v.duration) && v.duration > 0) setDuration(v.duration)
+                  if (v.videoWidth > 0 && v.videoHeight > 0) {
+                    videoDimsRef.current = { w: v.videoWidth, h: v.videoHeight }
+                    setVideoDims({ w: v.videoWidth, h: v.videoHeight })
+                  }
+                  if (stageModeRef.current === 'video') v.playbackRate = playbackRate
+                }}
+                onLoadedData={(e) => {
+                  if (stageModeRef.current === 'video' && !isExtracting) {
+                    processFrame(e.currentTarget.currentTime * 1000, false)
+                  }
+                }}
+                onSeeked={(e) => {
+                  if (stageModeRef.current === 'video' && !isExtracting) {
+                    processFrame(e.currentTarget.currentTime * 1000, false)
+                  }
+                }}
+                onEnded={() => {
+                  cancelLoop()
+                  setIsPlaying(false)
+                }}
+                className={`absolute inset-0 h-full w-full object-contain ${
+                  stageMode === 'replay' ? 'hidden' : ''
+                } ${stageMode === 'live' && facingMode === 'user' ? '-scale-x-100' : ''}`}
+              />
+              <canvas
+                ref={canvasRef}
+                className={`pointer-events-none absolute inset-0 h-full w-full object-contain ${
+                  stageMode === 'live' && facingMode === 'user' ? '-scale-x-100' : ''
                 }`}
-              >
-                <Circle className={`h-3 w-3 ${isScanning ? 'fill-current animate-pulse' : ''}`} />
-                {isScanning ? 'Stop Scan' : `Scan & Analyze (${playbackRate}×)`}
-              </button>
-              <span className="ml-2 font-mono text-xs text-zinc-400">
-                {formatMediaTime(currentTime)} / {safeDuration.toFixed(2)}s
-              </span>
-            </div>
+              />
 
-            <div className="flex flex-wrap items-center gap-3">
-              <div className="flex items-center gap-1 rounded-lg border border-zinc-800 bg-obsidian p-1">
-                {PLAYBACK_RATES.map((rate) => (
-                  <button
-                    key={rate}
-                    type="button"
-                    onClick={() => changeRate(rate)}
-                    className={`rounded-md px-2 py-1 text-xs font-medium transition ${
-                      playbackRate === rate
-                        ? 'bg-accent-purple text-white'
-                        : 'text-zinc-400 hover:text-zinc-100'
-                    }`}
-                  >
-                    {rate}×
-                  </button>
-                ))}
+              {/* Top-left protocol bar */}
+              {hasMedia && (
+                <div className="pointer-events-none absolute left-2.5 top-2.5 flex items-center gap-2 rounded border border-hairline bg-obsidian/85 px-2.5 py-1 font-mono text-[10px] text-zinc-300 backdrop-blur">
+                  <span className="uppercase text-zinc-100">{drill.shortLabel}</span>
+                  <span className="text-zinc-600">|</span>
+                  <span className="uppercase">{cameraPlane}</span>
+                  {stageMode === 'replay' && (
+                    <>
+                      <span className="text-zinc-600">|</span>
+                      <span className="text-accent-orange">SYNTHETIC REPLAY</span>
+                    </>
+                  )}
+                </div>
+              )}
+
+              {/* Bottom-left leg color key */}
+              {hasMedia && (
+                <div className="pointer-events-none absolute bottom-2.5 left-2.5 flex items-center gap-3 rounded border border-hairline bg-obsidian/85 px-2.5 py-1 font-mono text-[10px] backdrop-blur">
+                  <span className="inline-flex items-center gap-1.5 text-zinc-300">
+                    <span className="h-1.5 w-1.5 rounded-full bg-accent-purple" /> LEFT
+                  </span>
+                  <span className="inline-flex items-center gap-1.5 text-zinc-300">
+                    <span className="h-1.5 w-1.5 rounded-full bg-accent-orange" /> RIGHT
+                  </span>
+                  {protractorEnabled && (
+                    <span className="text-sky-300">
+                      CLICK 3 PTS ({protractorPoints.length}/3)
+                    </span>
+                  )}
+                </div>
+              )}
+
+              {/* Recording indicator */}
+              {isRecording && (
+                <div className="pointer-events-none absolute right-2.5 top-2.5 inline-flex items-center gap-1.5 rounded border border-rose-500/50 bg-obsidian/90 px-2.5 py-1 font-mono text-[10px] font-semibold text-rose-300">
+                  <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-rose-500" />
+                  REC · {recordedCount}f
+                </div>
+              )}
+
+              {/* Solo Countdown Overlay */}
+              {countdownRemaining !== null && (
+                <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center bg-obsidian/70 backdrop-blur-xs">
+                  <div className="font-mono text-7xl font-bold tabular-nums text-accent-orange">
+                    {countdownRemaining}
+                  </div>
+                  <div className="mt-2 font-mono text-xs uppercase tracking-widest text-zinc-300">
+                    STEP INTO FRAME - RECORDING STARTS AUTOMATICALLY
+                  </div>
+                </div>
+              )}
+
+              {/* Deterministic Extraction Overlay */}
+              {isExtracting && (
+                <div className="absolute inset-x-3 bottom-3 rounded-md border border-hairline-strong bg-obsidian/95 p-3 backdrop-blur">
+                  <div className="flex items-center justify-between gap-2 font-mono text-[11px]">
+                    <span className="text-zinc-200">{extractStatusText}</span>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        extractAbortRef.current?.abort()
+                      }}
+                      className="inline-flex items-center gap-1 rounded border border-rose-500/50 bg-rose-500/15 px-2 py-0.5 text-[10px] text-rose-200 hover:bg-rose-500/25"
+                    >
+                      <X className="h-3 w-3" /> Cancel
+                    </button>
+                  </div>
+                  <div className="mt-2 h-1.5 w-full overflow-hidden rounded-sm bg-surface-raised">
+                    <div
+                      className="h-full bg-accent-orange transition-all duration-75"
+                      style={{ width: `${extractPct}%` }}
+                    />
+                  </div>
+                </div>
+              )}
+
+              {/* Standby Stage */}
+              {!hasMedia && (
+                <div className="absolute inset-0 flex flex-col items-center justify-center gap-2.5 bg-surface px-6 text-center">
+                  <div className="font-mono text-[11px] uppercase tracking-widest text-zinc-500">
+                    CAPTURE STAGE STANDBY // {drill.shortLabel.toUpperCase()} ({cameraPlane.toUpperCase()})
+                  </div>
+                  <p className="max-w-md text-xs leading-relaxed text-zinc-400">
+                    {drill.framingHint}. Start live camera, drop a 60-240 fps clip onto this
+                    viewport for deterministic 0-drop extraction, or load a Reference Trial.
+                  </p>
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Playback, Trim Handles & 0-Drop Extraction Deck (Video or Reference Replay) */}
+          {((stageMode === 'video' && videoLoaded) || stageMode === 'replay') && (
+            <div className="space-y-2.5 rounded-lg border border-hairline bg-surface p-3">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-zinc-400">
+                <span className="truncate font-mono text-zinc-200">{videoName}</span>
+                <span className="font-mono text-[10px] text-zinc-500">
+                  SPACE: PLAY · ARROWS: STEP{stageMode === 'video' ? ' · [ / ]: TRIM IN/OUT' : ''}
+                </span>
               </div>
 
-              <label className="flex items-center gap-1.5 text-xs text-zinc-400">
-                Clip FPS
-                <select
-                  value={recordedFps}
-                  onChange={(e) => setRecordedFps(Number(e.target.value))}
-                  className="rounded-lg border border-zinc-700 bg-surface-raised px-2 py-1 text-xs text-zinc-100"
-                >
-                  {RECORDED_FPS_OPTIONS.map((fps) => (
-                    <option key={fps} value={fps}>
-                      {fps} fps
-                    </option>
-                  ))}
-                </select>
-              </label>
-            </div>
-          </div>
+              {/* Scrubber with trim bar visualization */}
+              <div className="relative">
+                {stageMode === 'video' && safeDuration > 0 && (trimInSec !== null || trimOutSec !== null) && (
+                  <div className="pointer-events-none mb-1 h-1 w-full overflow-hidden rounded-sm bg-obsidian">
+                    <div
+                      className="h-full bg-accent-orange/70"
+                      style={{
+                        marginLeft: `${(trimBounds.startSec / safeDuration) * 100}%`,
+                        width: `${((trimBounds.endSec - trimBounds.startSec) / safeDuration) * 100}%`,
+                      }}
+                    />
+                  </div>
+                )}
+                <input
+                  type="range"
+                  min={0}
+                  max={safeDuration || 1}
+                  step={1 / Math.max(1, recordedFps)}
+                  value={Math.min(currentTime, safeDuration || 1)}
+                  disabled={safeDuration <= 0 || isExtracting}
+                  onChange={handleScrub}
+                  className="w-full accent-accent-orange disabled:opacity-40"
+                />
+              </div>
 
-          {recordedFps >= 120 && playbackRate === 1 && (
-            <p className="text-[11px] text-amber-300/90">
-              High-FPS note: on a typical 60 Hz display, playing a {recordedFps} fps clip at 1× can
-              skip frames. Switch to 0.25× before running Scan & Analyze for denser landing samples.
-            </p>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={isExtracting}
+                    onClick={() => stepFrame(-1)}
+                    title="Previous frame (Left Arrow)"
+                    className="rounded-md border border-hairline bg-surface-raised p-1.5 text-zinc-200 transition hover:border-hairline-strong disabled:opacity-40"
+                  >
+                    <SkipBack className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isExtracting}
+                    onClick={() => void togglePlayPause()}
+                    className="inline-flex items-center gap-1.5 rounded-md bg-accent-orange px-3 py-1.5 text-xs font-semibold text-zinc-950 transition hover:bg-[#ff703d] disabled:opacity-40"
+                  >
+                    {isPlayingAny ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
+                    {isPlayingAny ? 'Pause' : 'Play'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isExtracting}
+                    onClick={() => stepFrame(1)}
+                    title="Next frame (Right Arrow)"
+                    className="rounded-md border border-hairline bg-surface-raised p-1.5 text-zinc-200 transition hover:border-hairline-strong disabled:opacity-40"
+                  >
+                    <SkipForward className="h-3.5 w-3.5" />
+                  </button>
+
+                  {stageMode === 'video' && (
+                    <>
+                      <button
+                        type="button"
+                        disabled={isExtracting}
+                        onClick={() => setTrimInSec(currentTime)}
+                        title="Set Trim In ([)"
+                        className="inline-flex items-center gap-1 rounded-md border border-hairline bg-obsidian px-2 py-1.5 font-mono text-[10px] text-zinc-300 hover:border-hairline-strong"
+                      >
+                        <Scissors className="h-3 w-3 text-accent-orange" />
+                        IN {trimInSec !== null ? `${trimInSec.toFixed(2)}s` : ''}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isExtracting}
+                        onClick={() => setTrimOutSec(currentTime)}
+                        title="Set Trim Out (])"
+                        className="inline-flex items-center gap-1 rounded-md border border-hairline bg-obsidian px-2 py-1.5 font-mono text-[10px] text-zinc-300 hover:border-hairline-strong"
+                      >
+                        OUT {trimOutSec !== null ? `${trimOutSec.toFixed(2)}s` : ''}
+                      </button>
+                      {(trimInSec !== null || trimOutSec !== null) && (
+                        <button
+                          type="button"
+                          disabled={isExtracting}
+                          onClick={() => {
+                            setTrimInSec(null)
+                            setTrimOutSec(null)
+                          }}
+                          className="rounded border border-hairline px-1.5 py-1 font-mono text-[10px] text-zinc-500 hover:text-zinc-200"
+                        >
+                          CLR
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => void runDeterministicExtraction()}
+                        disabled={modelStatus !== 'ready'}
+                        className={`ml-1 inline-flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs font-semibold transition disabled:opacity-40 ${
+                          isExtracting
+                            ? 'border-rose-500/60 bg-rose-500/15 text-rose-200'
+                            : 'border-accent-orange/60 bg-accent-orange/15 text-orange-200 hover:bg-accent-orange/25'
+                        }`}
+                      >
+                        {isExtracting ? 'Abort Extract' : '0-Drop Extract & Analyze'}
+                      </button>
+                    </>
+                  )}
+
+                  <span className="ml-1 font-mono text-[11px] tabular-nums text-zinc-400">
+                    {formatMediaTime(currentTime)} / {safeDuration.toFixed(2)}s
+                  </span>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="flex items-center gap-0.5 rounded-md border border-hairline bg-obsidian p-0.5">
+                    {PLAYBACK_RATES.map((rate) => (
+                      <button
+                        key={rate}
+                        type="button"
+                        onClick={() => changeRate(rate)}
+                        className={`rounded px-2 py-0.5 font-mono text-[11px] transition ${
+                          playbackRate === rate
+                            ? 'bg-surface-raised text-zinc-100'
+                            : 'text-zinc-500 hover:text-zinc-200'
+                        }`}
+                      >
+                        {rate}&times;
+                      </button>
+                    ))}
+                  </div>
+
+                  {stageMode === 'video' && (
+                    <label className="flex items-center gap-1.5 font-mono text-[11px] text-zinc-400">
+                      FPS
+                      <select
+                        value={recordedFps}
+                        disabled={isExtracting}
+                        onChange={(e) => setRecordedFps(Number(e.target.value))}
+                        className="rounded-md border border-hairline bg-obsidian px-2 py-1 font-mono text-[11px] text-zinc-100"
+                      >
+                        {RECORDED_FPS_OPTIONS.map((fps) => (
+                          <option key={fps} value={fps}>
+                            {fps}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Compact Buffer Status Strip */}
+          {latestCapture && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-hairline bg-surface px-3.5 py-2 text-[11px]">
+              <div className="flex flex-wrap items-center gap-2 font-mono text-zinc-300 tabular-nums">
+                <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+                <span>{latestCapture.frameCount} FRAMES</span>
+                <span className="text-zinc-600">|</span>
+                <span>{latestCapture.durationSec.toFixed(2)}s</span>
+                {latestCapture.telemetry && (
+                  <>
+                    <span className="text-zinc-600">|</span>
+                    <span>{latestCapture.telemetry.effectiveFps} FPS EFF</span>
+                    <span className="text-zinc-600">|</span>
+                    <span>{latestCapture.telemetry.missedDetections} MISSED</span>
+                  </>
+                )}
+                {captureCapped && (
+                  <span className="text-amber-300">(CAP {MAX_RECORDED_FRAMES})</span>
+                )}
+              </div>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={downloadCaptureJson}
+                  className="inline-flex items-center gap-1 rounded-md border border-hairline bg-surface-raised px-2.5 py-1 font-mono text-[10px] text-zinc-200 transition hover:border-hairline-strong"
+                >
+                  <Download className="h-3 w-3 text-accent-orange" />
+                  RAW JSON
+                </button>
+                <button
+                  type="button"
+                  onClick={clearCapture}
+                  title="Clear capture"
+                  className="rounded-md border border-hairline bg-surface-raised p-1 text-zinc-400 transition hover:border-rose-500/40 hover:text-rose-300"
+                >
+                  <Trash2 className="h-3 w-3" />
+                </button>
+              </div>
+            </div>
           )}
         </div>
-      )}
 
-      {latestCapture && (
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-accent-purple/30 bg-surface px-4 py-3 text-xs">
-          <div className="flex flex-wrap items-center gap-2 text-zinc-300">
-            <span className="font-semibold text-white">Capture analyzed</span>
-            <span className="text-zinc-500">·</span>
-            <span>{latestCapture.frameCount} raw unmirrored frames</span>
-            <span className="text-zinc-500">·</span>
-            <span>{latestCapture.durationSec.toFixed(2)}s</span>
-            {captureCapped && (
-              <span className="rounded-full border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-amber-300">
-                Buffer cap ({MAX_RECORDED_FRAMES}) reached
-              </span>
-            )}
-          </div>
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={downloadCaptureJson}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-surface-raised px-3 py-1.5 font-medium text-zinc-100 transition hover:border-accent-orange/60"
-            >
-              <Download className="h-3.5 w-3.5 text-accent-orange" />
-              Raw Landmarks JSON
-            </button>
-            <button
-              type="button"
-              onClick={clearCapture}
-              title="Clear capture"
-              className="rounded-lg border border-zinc-800 bg-surface-raised p-1.5 text-zinc-400 transition hover:border-rose-500/40 hover:text-rose-300"
-            >
-              <Trash2 className="h-3.5 w-3.5" />
-            </button>
-          </div>
-        </div>
-      )}
+        {/* Right-Side Live Telemetry Rail */}
+        <TelemetryRail
+          drillId={drill.id}
+          cameraPlane={cameraPlane}
+          kinematics={liveKinematics}
+          landmarks={liveLandmarks}
+          tracking={trackingBadge}
+          protractorDeg={protractorAngle}
+          runtime={{
+            stageMode,
+            modelStatus,
+            modelQuality,
+            delegate: delegateUsed,
+            gpuFailover,
+            inferenceMs,
+            recordedCount,
+            isRecording,
+            isExtracting,
+          }}
+        />
+      </div>
     </div>
   )
 }

@@ -1,5 +1,5 @@
 import { CORE_LOWER_BODY_INDICES, POSE_LANDMARK } from './landmarks'
-import type { CameraPlane, LandmarkSample } from '../types/report'
+import type { CameraPlane, LandmarkSample, TrunkLeanDirection } from '../types/report'
 
 export type LegSide = 'left' | 'right'
 
@@ -14,14 +14,28 @@ export interface FrameKinematics {
   trackingVisibilityAvg: number
   leftKneeFlexionDeg: number | null
   rightKneeFlexionDeg: number | null
+  leftWorldKneeFlexionDeg: number | null
+  rightWorldKneeFlexionDeg: number | null
   leftFppaDeg: number | null
   rightFppaDeg: number | null
+  signedTrunkLeanDeg: number | null
   lateralTrunkLeanDeg: number | null
+  pelvicDropDeg: number | null
+  pelvisWidthNorm: number | null
   leftLegSpanY: number | null
   rightLegSpanY: number | null
+  scaleRefWidth: number | null
+  leftNormLegSpan: number | null
+  rightNormLegSpan: number | null
   leftAnkleY: number | null
   rightAnkleY: number | null
+  hipTiltDeltaY: number | null
   stanceWidthRatio: number | null
+  leftPlantOffsetRatio: number | null
+  rightPlantOffsetRatio: number | null
+  cameraYawDeg: number | null
+  planeAlignmentErrorDeg: number | null
+  facingSign: 1 | -1
   nordicHipBreakDeg: number | null
   nordicForwardLeanDeg: number | null
   nordicSide: LegSide | null
@@ -30,6 +44,10 @@ export interface FrameKinematics {
 export interface ExtractKinematicsOptions {
   aspectRatio?: number
   minVisibility?: number
+  facingSignOverride?: 1 | -1
+  cameraPlane?: CameraPlane
+  horizonTiltDeg?: number
+  worldLandmarks?: readonly LandmarkSample[] | null
 }
 
 const DEFAULT_MIN_VISIBILITY = 0.35
@@ -54,6 +72,10 @@ function safeAspect(aspectRatio?: number): number {
     : 1
 }
 
+function safeHorizon(horizonTiltDeg?: number): number {
+  return typeof horizonTiltDeg === 'number' && Number.isFinite(horizonTiltDeg) ? horizonTiltDeg : 0
+}
+
 function isUsablePoint(lm: LandmarkSample | undefined, minVisibility: number): lm is LandmarkSample {
   return (
     lm !== undefined &&
@@ -63,9 +85,10 @@ function isUsablePoint(lm: LandmarkSample | undefined, minVisibility: number): l
   )
 }
 
-/**
- * Interior angle at vertex B formed by segments BA and BC in isotropic 2D coordinates (0..180 deg).
- */
+function isUsable3DPoint(lm: LandmarkSample | undefined, minVisibility: number): lm is LandmarkSample {
+  return isUsablePoint(lm, minVisibility) && Number.isFinite(lm.z)
+}
+
 export function computeJointAngleDeg(
   a: LandmarkSample | undefined,
   b: LandmarkSample | undefined,
@@ -95,10 +118,6 @@ export function computeJointAngleDeg(
   return (Math.acos(cosTheta) * 180) / Math.PI
 }
 
-/**
- * 2D knee flexion angle (0 deg = straight leg, 90 deg = right-angle bend).
- * Clinically meaningful in sagittal (side) view; foreshortened in straight-on frontal view.
- */
 export function computeKneeFlexionDeg(
   landmarks: readonly LandmarkSample[],
   side: LegSide,
@@ -109,11 +128,48 @@ export function computeKneeFlexionDeg(
   const knee = landmarks[side === 'left' ? POSE_LANDMARK.LEFT_KNEE : POSE_LANDMARK.RIGHT_KNEE]
   const ankle = landmarks[side === 'left' ? POSE_LANDMARK.LEFT_ANKLE : POSE_LANDMARK.RIGHT_ANKLE]
   const interior = computeJointAngleDeg(hip, knee, ankle, aspectRatio, minVisibility)
-  if (interior === null) return null
-  return Math.max(0, 180 - interior)
+  return interior !== null ? Math.max(0, 180 - interior) : null
 }
 
-function inferFacingSign(landmarks: readonly LandmarkSample[], minVisibility: number): 1 | -1 {
+/**
+ * 3D metric knee flexion estimated from MediaPipe worldLandmarks (meters).
+ */
+export function computeWorld3DKneeFlexionDeg(
+  worldLandmarks: readonly LandmarkSample[] | null | undefined,
+  side: LegSide,
+  minVisibility = DEFAULT_MIN_VISIBILITY,
+): number | null {
+  if (!worldLandmarks || worldLandmarks.length < 29) return null
+  const hip = worldLandmarks[side === 'left' ? POSE_LANDMARK.LEFT_HIP : POSE_LANDMARK.RIGHT_HIP]
+  const knee = worldLandmarks[side === 'left' ? POSE_LANDMARK.LEFT_KNEE : POSE_LANDMARK.RIGHT_KNEE]
+  const ankle = worldLandmarks[side === 'left' ? POSE_LANDMARK.LEFT_ANKLE : POSE_LANDMARK.RIGHT_ANKLE]
+  if (
+    !isUsable3DPoint(hip, minVisibility) ||
+    !isUsable3DPoint(knee, minVisibility) ||
+    !isUsable3DPoint(ankle, minVisibility)
+  ) {
+    return null
+  }
+
+  const ux = hip.x - knee.x
+  const uy = hip.y - knee.y
+  const uz = hip.z - knee.z
+  const vx = ankle.x - knee.x
+  const vy = ankle.y - knee.y
+  const vz = ankle.z - knee.z
+
+  const magU = Math.hypot(ux, uy, uz)
+  const magV = Math.hypot(vx, vy, vz)
+  if (magU < 0.05 || magV < 0.05) return null
+
+  const cosTheta = Math.max(-1, Math.min(1, (ux * vx + uy * vy + uz * vz) / (magU * magV)))
+  return Math.max(0, 180 - (Math.acos(cosTheta) * 180) / Math.PI)
+}
+
+export function inferFacingSign(
+  landmarks: readonly LandmarkSample[],
+  minVisibility = DEFAULT_MIN_VISIBILITY,
+): 1 | -1 {
   const lHip = landmarks[POSE_LANDMARK.LEFT_HIP]
   const rHip = landmarks[POSE_LANDMARK.RIGHT_HIP]
   if (isUsablePoint(lHip, minVisibility) && isUsablePoint(rHip, minVisibility)) {
@@ -132,16 +188,31 @@ function inferFacingSign(landmarks: readonly LandmarkSample[], minVisibility: nu
 }
 
 /**
- * Signed Frontal-Plane Projection Angle (FPPA) in degrees:
- *   + positive = medial knee collapse (valgus, knee moving toward body midline)
- *   - negative = lateral knee bow (varus)
- *     0 deg    = neutral hip-knee-ankle alignment
+ * Locks clip-level facing sign via majority vote across usable frames so brief mid-cut pivots
+ * cannot invert valgus (+) into varus (-).
  */
+export function inferClipFacingSign(
+  frames: ReadonlyArray<{ landmarks: readonly LandmarkSample[] }>,
+  minVisibility = DEFAULT_MIN_VISIBILITY,
+): 1 | -1 {
+  let votes = 0
+  for (const frame of frames) {
+    const lHip = frame.landmarks[POSE_LANDMARK.LEFT_HIP]
+    const rHip = frame.landmarks[POSE_LANDMARK.RIGHT_HIP]
+    if (isUsablePoint(lHip, minVisibility) && isUsablePoint(rHip, minVisibility)) {
+      const dx = lHip.x - rHip.x
+      if (Math.abs(dx) > 0.015) votes += dx >= 0 ? 1 : -1
+    }
+  }
+  return votes >= 0 ? 1 : -1
+}
+
 export function computeSignedFppaDeg(
   landmarks: readonly LandmarkSample[],
   side: LegSide,
   aspectRatio = 1,
   minVisibility = DEFAULT_MIN_VISIBILITY,
+  facingSignOverride?: 1 | -1,
 ): number | null {
   const hip = landmarks[side === 'left' ? POSE_LANDMARK.LEFT_HIP : POSE_LANDMARK.RIGHT_HIP]
   const knee = landmarks[side === 'left' ? POSE_LANDMARK.LEFT_KNEE : POSE_LANDMARK.RIGHT_KNEE]
@@ -156,30 +227,26 @@ export function computeSignedFppaDeg(
   }
 
   const ar = safeAspect(aspectRatio)
-  // Downward thigh (hip -> knee) and downward shank (knee -> ankle)
   const ax = (knee.x - hip.x) * ar
   const ay = knee.y - hip.y
   const bx = (ankle.x - knee.x) * ar
   const by = ankle.y - knee.y
-
   if (Math.hypot(ax, ay) < EPSILON || Math.hypot(bx, by) < EPSILON) return null
 
   const cross = ax * by - ay * bx
   const dot = ax * bx + ay * by
   if (Math.abs(cross) < EPSILON && Math.abs(dot) < EPSILON) return null
 
-  const facingSign = inferFacingSign(landmarks, minVisibility)
+  const facingSign = facingSignOverride ?? inferFacingSign(landmarks, minVisibility)
   const valgusSign = side === 'right' ? facingSign : -facingSign
   return valgusSign * ((Math.atan2(cross, dot) * 180) / Math.PI)
 }
 
-/**
- * Lateral trunk lean away from vertical (0 deg = upright torso, always >= 0).
- */
-export function computeLateralTrunkLeanDeg(
+export function computeSignedLateralTrunkLeanDeg(
   landmarks: readonly LandmarkSample[],
   aspectRatio = 1,
   minVisibility = DEFAULT_MIN_VISIBILITY,
+  horizonTiltDeg = 0,
 ): number | null {
   const lHip = landmarks[POSE_LANDMARK.LEFT_HIP]
   const rHip = landmarks[POSE_LANDMARK.RIGHT_HIP]
@@ -196,23 +263,99 @@ export function computeLateralTrunkLeanDeg(
   }
 
   const ar = safeAspect(aspectRatio)
-  const midHipX = (lHip.x + rHip.x) / 2
-  const midHipY = (lHip.y + rHip.y) / 2
-  const midShoulderX = (lShoulder.x + rShoulder.x) / 2
-  const midShoulderY = (lShoulder.y + rShoulder.y) / 2
-
-  const tx = (midShoulderX - midHipX) * ar
-  const ty = midShoulderY - midHipY // negative when shoulder is above hip
+  const tx = ((lShoulder.x + rShoulder.x) / 2 - (lHip.x + rHip.x) / 2) * ar
+  const ty = (lShoulder.y + rShoulder.y) / 2 - (lHip.y + rHip.y) / 2
   if (Math.hypot(tx, ty) < EPSILON) return null
 
-  return (Math.atan2(Math.abs(tx), -ty) * 180) / Math.PI
+  return (Math.atan2(tx, -ty) * 180) / Math.PI - safeHorizon(horizonTiltDeg)
+}
+
+export function computeLateralTrunkLeanDeg(
+  landmarks: readonly LandmarkSample[],
+  aspectRatio = 1,
+  minVisibility = DEFAULT_MIN_VISIBILITY,
+  horizonTiltDeg = 0,
+): number | null {
+  const signed = computeSignedLateralTrunkLeanDeg(landmarks, aspectRatio, minVisibility, horizonTiltDeg)
+  return signed !== null ? Math.abs(signed) : null
 }
 
 /**
- * Side-view Nordic Hamstring Lower metrics on the clearer side:
- * - hipBreakDeg: deviation from straight shoulder-hip-knee line (0 deg = rigid plank)
- * - forwardLeanDeg: knee-to-hip forward tilt from vertical (0 deg = upright kneeling)
+ * Classifies lateral trunk lean relative to the planted limb:
+ * - ipsilateral: leaning OVER the planted knee (elevates lateral ground-force valgus moment)
+ * - contralateral: leaning AWAY from the planted knee
  */
+export function classifyTrunkLeanDirection(
+  signedLeanDeg: number | null,
+  plantedSide: 'left' | 'right' | 'bilateral',
+  facingSign: 1 | -1,
+): TrunkLeanDirection | null {
+  if (signedLeanDeg === null || !Number.isFinite(signedLeanDeg)) return null
+  if (plantedSide === 'bilateral' || Math.abs(signedLeanDeg) < 3) return 'neutral'
+  const plantedDirX = plantedSide === 'left' ? facingSign : -facingSign
+  return signedLeanDeg * plantedDirX > 0 ? 'ipsilateral' : 'contralateral'
+}
+
+/**
+ * Frontal-plane pelvic obliquity / Trendelenburg hip drop (degrees from calibrated horizontal).
+ */
+export function computePelvicDropDeg(
+  landmarks: readonly LandmarkSample[],
+  aspectRatio = 1,
+  minVisibility = DEFAULT_MIN_VISIBILITY,
+  horizonTiltDeg = 0,
+): number | null {
+  const lHip = landmarks[POSE_LANDMARK.LEFT_HIP]
+  const rHip = landmarks[POSE_LANDMARK.RIGHT_HIP]
+  if (!isUsablePoint(lHip, minVisibility) || !isUsablePoint(rHip, minVisibility)) return null
+
+  const ar = safeAspect(aspectRatio)
+  const leftMost = lHip.x <= rHip.x ? lHip : rHip
+  const rightMost = lHip.x <= rHip.x ? rHip : lHip
+  const dx = (rightMost.x - leftMost.x) * ar
+  const dy = rightMost.y - leftMost.y
+  if (dx < 0.02) return null
+
+  const rollDeg = (Math.atan2(dy, dx) * 180) / Math.PI - safeHorizon(horizonTiltDeg)
+  return Math.abs(rollDeg)
+}
+
+/**
+ * 3D body yaw relative to camera optical axis from worldLandmarks (meters):
+ *   0 deg = pure frontal, 90 deg = pure sagittal profile.
+ */
+export function computeCameraYawDeg(
+  worldLandmarks: readonly LandmarkSample[] | null | undefined,
+  minVisibility = DEFAULT_MIN_VISIBILITY,
+): number | null {
+  if (!worldLandmarks || worldLandmarks.length < 25) return null
+  const angles: number[] = []
+  const pairs: ReadonlyArray<readonly [number, number]> = [
+    [POSE_LANDMARK.LEFT_HIP, POSE_LANDMARK.RIGHT_HIP],
+    [POSE_LANDMARK.LEFT_SHOULDER, POSE_LANDMARK.RIGHT_SHOULDER],
+  ]
+
+  for (const [lIdx, rIdx] of pairs) {
+    const l = worldLandmarks[lIdx]
+    const r = worldLandmarks[rIdx]
+    if (!isUsable3DPoint(l, minVisibility) || !isUsable3DPoint(r, minVisibility)) continue
+    const dx = Math.abs(l.x - r.x)
+    const dz = Math.abs(l.z - r.z)
+    if (Math.hypot(dx, dz) < 0.05) continue
+    angles.push((Math.atan2(dz, dx) * 180) / Math.PI)
+  }
+
+  return angles.length > 0 ? angles.reduce((a, b) => a + b, 0) / angles.length : null
+}
+
+export function computePlaneAlignmentErrorDeg(
+  yawDeg: number | null,
+  cameraPlane: CameraPlane,
+): number | null {
+  if (yawDeg === null || !Number.isFinite(yawDeg)) return null
+  return cameraPlane === 'frontal' ? Math.abs(yawDeg) : Math.abs(90 - yawDeg)
+}
+
 export function computeNordicPoseMetrics(
   landmarks: readonly LandmarkSample[],
   aspectRatio = 1,
@@ -244,7 +387,7 @@ export function computeNordicPoseMetrics(
   let forwardLeanDeg: number | null = null
   if (isUsablePoint(h, minVisibility) && isUsablePoint(k, minVisibility)) {
     const kx = (h.x - k.x) * ar
-    const ky = h.y - k.y // negative when hip is above knee
+    const ky = h.y - k.y
     if (Math.hypot(kx, ky) >= EPSILON) {
       forwardLeanDeg = (Math.atan2(Math.abs(kx), -ky) * 180) / Math.PI
     }
@@ -265,28 +408,69 @@ export function computeLegSpanY(
   return span > 0.02 ? span : null
 }
 
+/**
+ * Per-frame local body width reference (shoulder span, fallback hip span * 1.45)
+ * making frontal depth invariant to perspective zoom when running toward the camera.
+ */
+export function computeScaleRefWidth(
+  landmarks: readonly LandmarkSample[],
+  aspectRatio = 1,
+  minVisibility = DEFAULT_MIN_VISIBILITY,
+): number | null {
+  const ar = safeAspect(aspectRatio)
+  const lS = landmarks[POSE_LANDMARK.LEFT_SHOULDER]
+  const rS = landmarks[POSE_LANDMARK.RIGHT_SHOULDER]
+  if (isUsablePoint(lS, minVisibility) && isUsablePoint(rS, minVisibility)) {
+    const span = Math.hypot((lS.x - rS.x) * ar, lS.y - rS.y)
+    if (span > 0.025) return span
+  }
+  const lH = landmarks[POSE_LANDMARK.LEFT_HIP]
+  const rH = landmarks[POSE_LANDMARK.RIGHT_HIP]
+  if (isUsablePoint(lH, minVisibility) && isUsablePoint(rH, minVisibility)) {
+    const span = Math.hypot((lH.x - rH.x) * ar, lH.y - rH.y)
+    if (span > 0.02) return span * 1.45
+  }
+  return null
+}
+
 export function computeStanceWidthRatio(
   landmarks: readonly LandmarkSample[],
   aspectRatio = 1,
   minVisibility = DEFAULT_MIN_VISIBILITY,
 ): number | null {
-  const lShoulder = landmarks[POSE_LANDMARK.LEFT_SHOULDER]
-  const rShoulder = landmarks[POSE_LANDMARK.RIGHT_SHOULDER]
+  const scaleRef = computeScaleRefWidth(landmarks, aspectRatio, minVisibility)
   const lAnkle = landmarks[POSE_LANDMARK.LEFT_ANKLE]
   const rAnkle = landmarks[POSE_LANDMARK.RIGHT_ANKLE]
+  if (scaleRef === null || !isUsablePoint(lAnkle, minVisibility) || !isUsablePoint(rAnkle, minVisibility)) {
+    return null
+  }
+  const ar = safeAspect(aspectRatio)
+  return Math.abs((lAnkle.x - rAnkle.x) * ar) / scaleRef
+}
+
+/**
+ * Lateral reach from pelvis center to planted ankle normalized by shoulder width.
+ */
+export function computePlantFootOffsetRatio(
+  landmarks: readonly LandmarkSample[],
+  side: LegSide,
+  aspectRatio = 1,
+  minVisibility = DEFAULT_MIN_VISIBILITY,
+): number | null {
+  const scaleRef = computeScaleRefWidth(landmarks, aspectRatio, minVisibility)
+  const lHip = landmarks[POSE_LANDMARK.LEFT_HIP]
+  const rHip = landmarks[POSE_LANDMARK.RIGHT_HIP]
+  const ankle = landmarks[side === 'left' ? POSE_LANDMARK.LEFT_ANKLE : POSE_LANDMARK.RIGHT_ANKLE]
   if (
-    !isUsablePoint(lShoulder, minVisibility) ||
-    !isUsablePoint(rShoulder, minVisibility) ||
-    !isUsablePoint(lAnkle, minVisibility) ||
-    !isUsablePoint(rAnkle, minVisibility)
+    scaleRef === null ||
+    !isUsablePoint(lHip, minVisibility) ||
+    !isUsablePoint(rHip, minVisibility) ||
+    !isUsablePoint(ankle, minVisibility)
   ) {
     return null
   }
   const ar = safeAspect(aspectRatio)
-  const shoulderW = Math.abs((lShoulder.x - rShoulder.x) * ar)
-  const ankleW = Math.abs((lAnkle.x - rAnkle.x) * ar)
-  if (shoulderW < 0.02) return null
-  return ankleW / shoulderW
+  return Math.abs((ankle.x - (lHip.x + rHip.x) / 2) * ar) / scaleRef
 }
 
 export function computeFrameVisibilityAvg(landmarks: readonly LandmarkSample[]): number {
@@ -299,10 +483,6 @@ export function computeFrameVisibilityAvg(landmarks: readonly LandmarkSample[]):
   return sum / CORE_LOWER_BODY_INDICES.length
 }
 
-/**
- * Bilateral Limb Symmetry Index (LSI) in percent: min(|L|, |R|) / max(|L|, |R|) * 100.
- * Returns null if either side is missing.
- */
 export function computeLimbSymmetryIndex(
   leftValue: number | null,
   rightValue: number | null,
@@ -329,23 +509,53 @@ export function extractFrameKinematics(
 ): FrameKinematics {
   const ar = safeAspect(options.aspectRatio)
   const minVis = options.minVisibility ?? DEFAULT_MIN_VISIBILITY
+  const plane = options.cameraPlane ?? 'frontal'
+  const horizon = safeHorizon(options.horizonTiltDeg)
+  const facingSign = options.facingSignOverride ?? inferFacingSign(landmarks, minVis)
   const nordic = computeNordicPoseMetrics(landmarks, ar, minVis)
   const lAnkle = landmarks[POSE_LANDMARK.LEFT_ANKLE]
   const rAnkle = landmarks[POSE_LANDMARK.RIGHT_ANKLE]
+  const lHip = landmarks[POSE_LANDMARK.LEFT_HIP]
+  const rHip = landmarks[POSE_LANDMARK.RIGHT_HIP]
+
+  const scaleRefWidth = computeScaleRefWidth(landmarks, ar, minVis)
+  const leftLegSpanY = computeLegSpanY(landmarks, 'left', minVis)
+  const rightLegSpanY = computeLegSpanY(landmarks, 'right', minVis)
+  const signedTrunkLeanDeg = computeSignedLateralTrunkLeanDeg(landmarks, ar, minVis, horizon)
+  const cameraYawDeg = computeCameraYawDeg(options.worldLandmarks, minVis)
+  const pelvisWidthNorm =
+    isUsablePoint(lHip, minVis) && isUsablePoint(rHip, minVis) ? Math.abs(lHip.x - rHip.x) : null
 
   return {
     timestampMs,
     trackingVisibilityAvg: computeFrameVisibilityAvg(landmarks),
     leftKneeFlexionDeg: computeKneeFlexionDeg(landmarks, 'left', ar, minVis),
     rightKneeFlexionDeg: computeKneeFlexionDeg(landmarks, 'right', ar, minVis),
-    leftFppaDeg: computeSignedFppaDeg(landmarks, 'left', ar, minVis),
-    rightFppaDeg: computeSignedFppaDeg(landmarks, 'right', ar, minVis),
-    lateralTrunkLeanDeg: computeLateralTrunkLeanDeg(landmarks, ar, minVis),
-    leftLegSpanY: computeLegSpanY(landmarks, 'left', minVis),
-    rightLegSpanY: computeLegSpanY(landmarks, 'right', minVis),
+    leftWorldKneeFlexionDeg: computeWorld3DKneeFlexionDeg(options.worldLandmarks, 'left', minVis),
+    rightWorldKneeFlexionDeg: computeWorld3DKneeFlexionDeg(options.worldLandmarks, 'right', minVis),
+    leftFppaDeg: computeSignedFppaDeg(landmarks, 'left', ar, minVis, facingSign),
+    rightFppaDeg: computeSignedFppaDeg(landmarks, 'right', ar, minVis, facingSign),
+    signedTrunkLeanDeg,
+    lateralTrunkLeanDeg: signedTrunkLeanDeg !== null ? Math.abs(signedTrunkLeanDeg) : null,
+    pelvicDropDeg: computePelvicDropDeg(landmarks, ar, minVis, horizon),
+    pelvisWidthNorm,
+    leftLegSpanY,
+    rightLegSpanY,
+    scaleRefWidth,
+    leftNormLegSpan:
+      leftLegSpanY !== null && scaleRefWidth !== null ? leftLegSpanY / scaleRefWidth : leftLegSpanY,
+    rightNormLegSpan:
+      rightLegSpanY !== null && scaleRefWidth !== null ? rightLegSpanY / scaleRefWidth : rightLegSpanY,
     leftAnkleY: isUsablePoint(lAnkle, minVis) ? lAnkle.y : null,
     rightAnkleY: isUsablePoint(rAnkle, minVis) ? rAnkle.y : null,
+    hipTiltDeltaY:
+      isUsablePoint(lHip, minVis) && isUsablePoint(rHip, minVis) ? lHip.y - rHip.y : null,
     stanceWidthRatio: computeStanceWidthRatio(landmarks, ar, minVis),
+    leftPlantOffsetRatio: computePlantFootOffsetRatio(landmarks, 'left', ar, minVis),
+    rightPlantOffsetRatio: computePlantFootOffsetRatio(landmarks, 'right', ar, minVis),
+    cameraYawDeg,
+    planeAlignmentErrorDeg: computePlaneAlignmentErrorDeg(cameraYawDeg, plane),
+    facingSign,
     nordicHipBreakDeg: nordic?.hipBreakDeg ?? null,
     nordicForwardLeanDeg: nordic?.forwardLeanDeg ?? null,
     nordicSide: nordic?.side ?? null,

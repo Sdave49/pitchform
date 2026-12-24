@@ -20,13 +20,30 @@ export interface ValidationSummary {
   n: number
   maeDeg: number
   rmseDeg: number
+  maxAbsErrorDeg: number
+  within5DegPct: number
   biasDeg: number
   sdDiffDeg: number
+  semDeg: number
+  mdc95Deg: number
   upperLoaDeg: number
   lowerLoaDeg: number
+  proportionalBiasSlope: number | null
   pearsonR: number | null
   icc21: number | null
   points: BlandAltmanPoint[]
+}
+
+export interface StratifiedValidationGroup {
+  metric: string
+  label: string
+  summary: ValidationSummary
+}
+
+export interface StratifiedValidationReport {
+  overall: ValidationSummary
+  byMetric: StratifiedValidationGroup[]
+  pooledInflationWarning: string | null
 }
 
 export interface CsvParseResult {
@@ -47,6 +64,27 @@ function round3(value: number): number {
   return Object.is(r, -0) ? 0 : r
 }
 
+const METRIC_LABELS: Record<string, string> = {
+  fppa_deg: 'Knee Valgus (FPPA)',
+  knee_flexion_deg: 'Knee Flexion Depth',
+  hip_break_deg: 'Nordic Hip Break',
+  trunk_lean_deg: 'Lateral Trunk Lean',
+  pelvic_drop_deg: 'Pelvic Obliquity',
+}
+
+function formatMetricGroupLabel(metricKey: string): string {
+  const mapped = METRIC_LABELS[metricKey]
+  if (mapped) return mapped
+  return metricKey
+    .replace(/_/g, ' ')
+    .replace(/\b\w/g, (ch) => ch.toUpperCase())
+}
+
+/**
+ * Full clinical method-comparison suite (PitchForm vs. 2D reference such as Kinovea):
+ * MAE, RMSE, Max Error, % within 5 deg, Bias, SD, SEM, MDC95, 95% Bland-Altman LoA,
+ * proportional bias slope (diff vs. mean), Pearson r, and absolute-agreement ICC(2,1).
+ */
 export function computeValidationStats(trials: readonly ValidationTrial[]): ValidationSummary {
   const valid = trials.filter(
     (t) => Number.isFinite(t.referenceDeg) && Number.isFinite(t.pitchformDeg),
@@ -58,10 +96,15 @@ export function computeValidationStats(trials: readonly ValidationTrial[]): Vali
       n: 0,
       maeDeg: 0,
       rmseDeg: 0,
+      maxAbsErrorDeg: 0,
+      within5DegPct: 0,
       biasDeg: 0,
       sdDiffDeg: 0,
+      semDeg: 0,
+      mdc95Deg: 0,
       upperLoaDeg: 0,
       lowerLoaDeg: 0,
+      proportionalBiasSlope: null,
       pearsonR: null,
       icc21: null,
       points: [],
@@ -87,14 +130,19 @@ export function computeValidationStats(trials: readonly ValidationTrial[]): Vali
   let sumDiff = 0
   let sumRef = 0
   let sumPf = 0
+  let maxAbs = 0
+  let within5Count = 0
 
   for (const t of valid) {
     const d = t.pitchformDeg - t.referenceDeg
-    sumAbs += Math.abs(d)
+    const ad = Math.abs(d)
+    sumAbs += ad
     sumSq += d * d
     sumDiff += d
     sumRef += t.referenceDeg
     sumPf += t.pitchformDeg
+    if (ad > maxAbs) maxAbs = ad
+    if (ad <= 5) within5Count += 1
   }
 
   const mae = sumAbs / n
@@ -102,16 +150,19 @@ export function computeValidationStats(trials: readonly ValidationTrial[]): Vali
   const bias = sumDiff / n
   const meanRef = sumRef / n
   const meanPf = sumPf / n
+  const grandMean = (meanRef + meanPf) / 2
 
   let sumDiffDevSq = 0
   let covSum = 0
   let varRefSum = 0
   let varPfSum = 0
-  const grandMean = (meanRef + meanPf) / 2
   let ssTargets = 0
+  let baCovSum = 0
+  let baMeanVarSum = 0
 
   for (const t of valid) {
     const d = t.pitchformDeg - t.referenceDeg
+    const rowMean = (t.referenceDeg + t.pitchformDeg) / 2
     sumDiffDevSq += (d - bias) * (d - bias)
 
     const dr = t.referenceDeg - meanRef
@@ -120,13 +171,20 @@ export function computeValidationStats(trials: readonly ValidationTrial[]): Vali
     varRefSum += dr * dr
     varPfSum += dp * dp
 
-    const rowMean = (t.referenceDeg + t.pitchformDeg) / 2
-    ssTargets += 2 * (rowMean - grandMean) * (rowMean - grandMean)
+    const dm = rowMean - grandMean
+    ssTargets += 2 * dm * dm
+    baCovSum += dm * (d - bias)
+    baMeanVarSum += dm * dm
   }
 
   const sdDiff = n >= 2 ? Math.sqrt(sumDiffDevSq / (n - 1)) : 0
+  const sem = sdDiff / Math.SQRT2
+  const mdc95 = 1.96 * Math.SQRT2 * sem
   const upperLoa = bias + 1.96 * sdDiff
   const lowerLoa = bias - 1.96 * sdDiff
+
+  const proportionalBiasSlope =
+    n >= 3 && baMeanVarSum > 1e-9 ? round3(baCovSum / baMeanVarSum) : null
 
   let pearsonR: number | null = null
   const rDenom = Math.sqrt(varRefSum * varPfSum)
@@ -149,14 +207,66 @@ export function computeValidationStats(trials: readonly ValidationTrial[]): Vali
     n,
     maeDeg: round2(mae),
     rmseDeg: round2(rmse),
+    maxAbsErrorDeg: round2(maxAbs),
+    within5DegPct: round2((within5Count / n) * 100),
     biasDeg: round2(bias),
     sdDiffDeg: round2(sdDiff),
+    semDeg: round2(sem),
+    mdc95Deg: round2(mdc95),
     upperLoaDeg: round2(upperLoa),
     lowerLoaDeg: round2(lowerLoa),
+    proportionalBiasSlope,
     pearsonR,
     icc21,
     points,
   }
+}
+
+/**
+ * Stratifies validation statistics per unique metric to guard against pooled-range ICC inflation.
+ */
+export function computeStratifiedValidation(
+  trials: readonly ValidationTrial[],
+): StratifiedValidationReport {
+  const overall = computeValidationStats(trials)
+  const grouped = new Map<string, ValidationTrial[]>()
+
+  for (const t of trials) {
+    if (!Number.isFinite(t.referenceDeg) || !Number.isFinite(t.pitchformDeg)) continue
+    const key = t.metric.trim().toLowerCase() || 'unspecified'
+    const list = grouped.get(key)
+    if (list) list.push(t)
+    else grouped.set(key, [t])
+  }
+
+  const byMetric: StratifiedValidationGroup[] = []
+  for (const [metric, list] of grouped.entries()) {
+    byMetric.push({
+      metric,
+      label: formatMetricGroupLabel(metric),
+      summary: computeValidationStats(list),
+    })
+  }
+
+  let pooledInflationWarning: string | null = null
+  if (byMetric.length > 1) {
+    const subIccs = byMetric
+      .map((g) => g.summary.icc21)
+      .filter((v): v is number => v !== null && Number.isFinite(v))
+
+    if (overall.icc21 !== null && subIccs.length > 0) {
+      const minSubIcc = Math.min(...subIccs)
+      if (overall.icc21 - minSubIcc >= 0.02) {
+        pooledInflationWarning =
+          `Pooled ICC(2,1) (${overall.icc21.toFixed(3)}) overstates the lowest stratified metric ICC(2,1) (${minSubIcc.toFixed(3)}) due to combined angle ranges. Report per-metric ICC(2,1) in academic submissions.`
+      } else {
+        pooledInflationWarning =
+          'Multiple heterogeneous metrics are pooled in the combined view. Inspect per-metric tabs for unbiased ICC(2,1) and MDC95 reporting.'
+      }
+    }
+  }
+
+  return { overall, byMetric, pooledInflationWarning }
 }
 
 function splitCsvLine(line: string): string[] {
@@ -297,8 +407,10 @@ export const SAMPLE_VALIDATION_TRIALS: readonly ValidationTrial[] = [
   { trial: 'S08', drill: 'drop_landing_lunge', metric: 'knee_flexion_deg', referenceDeg: 58.5, pitchformDeg: 55.9 },
   { trial: 'S09', drill: 'drop_landing_lunge', metric: 'knee_flexion_deg', referenceDeg: 67.2, pitchformDeg: 69.1 },
   { trial: 'S10', drill: 'drop_landing_lunge', metric: 'knee_flexion_deg', referenceDeg: 51.4, pitchformDeg: 49.8 },
-  { trial: 'S11', drill: 'nordic_lower', metric: 'hip_break_deg', referenceDeg: 14.5, pitchformDeg: 16.0 },
-  { trial: 'S12', drill: 'nordic_lower', metric: 'hip_break_deg', referenceDeg: 21.0, pitchformDeg: 19.6 },
+  { trial: 'S11', drill: 'nordic_lower', metric: 'hip_break_deg', referenceDeg: 9.5, pitchformDeg: 10.4 },
+  { trial: 'S12', drill: 'nordic_lower', metric: 'hip_break_deg', referenceDeg: 14.5, pitchformDeg: 16.0 },
+  { trial: 'S13', drill: 'nordic_lower', metric: 'hip_break_deg', referenceDeg: 21.0, pitchformDeg: 19.6 },
+  { trial: 'S14', drill: 'nordic_lower', metric: 'hip_break_deg', referenceDeg: 26.2, pitchformDeg: 27.4 },
 ]
 
 export function getValidationCsvTemplate(): string {

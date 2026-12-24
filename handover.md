@@ -1,16 +1,15 @@
-# PitchForm - Room Handover Spec (V1 Complete)
+# PitchForm - Release Handover (v3.0.0 Shipped)
 
-**Tagline:** Track your form. Protect your legs.
-**Repo:** `pitchform` | **Stack:** React 19 + TypeScript + Vite 8 + Tailwind v4 + Recharts + jsPDF + Vitest + Vercel
+**Repository:** `https://github.com/Sdave49/pitchform`
+**Branch:** `main` (tagged `v3.0.0`)
+**Stack:** React 19 + TypeScript + Vite 8 + Tailwind v4 + Recharts + jsPDF + MediaPipe Tasks Vision + Vitest + IndexedDB
 
-## Completed Phases
-- **Phase 0 (Batch 1):** Vite/React/TS/Tailwind v4/Vitest setup, `report.ts` v1 contract, local MediaPipe `.task` models (`full` + `heavy`).
-- **Phase 1 (Batches 2-3):** Local WASM runtime (unused `mask_tracker_wasm_*` trimmed), zero-dep One Euro Filter (`smoothing.ts`), `poseTracker.ts`, `CaptureStage.tsx` (live cam, upload, drag-drop, slow-mo `0.25x/0.5x/1x`, frame step, privacy mask, snapshot).
-- **Phase 2 (Batch 4):** Pure biomechanics engine (`metrics.ts`, `repDetector.ts`, `drills.ts`, `analyzeSession.ts`) with aspect-ratio correction and plane honesty.
-- **Phase 3 (Batch 5):** 3 synthetic demo sessions (`demoSessions.ts`), `ReportView.tsx` (Recharts), lazy `jsPDF` + JSON v1 export (`reportExport.ts`).
-- **Phase 4 (Batch 6):** `ValidationView.tsx` + `validationStats.ts` (Kinovea CSV, MAE, RMSE, Pearson r, ICC(2,1), Bland-Altman), lazy code splitting, `.github/workflows/ci.yml`, `vercel.json`, `README.md`.
+## Completed Milestones
+- **v1.0.0 (`4e8b5fc`):** Open-source 2D football biomechanics MVP.
+- **v2.0 Studio & FYP Core (`f3ec7b4`, `7ad0d40`):** Zero-phase 4th-order Butterworth (`filtfilt` + Winter 2009), visibility-gated One Euro, 3D yaw alignment gate, IC + `0-40 ms` valgus burst, Modified LESS checklist, 0-drop slow-mo extractor, matte-obsidian studio UI, bidirectional Video <-> Chart sync, stratified `ICC(2,1)` / `SEM` / `MDC95` validation lab.
+- **v3.0.0 Zero-Setup Dual-Phone 3D (`965b243`, `eb5c553`, `71f3e2f` + Vault):**
+  - Pure TS 3x3 SVD, 3-tier spatiotemporal sync (Audio FFT -> Vertical Hip Motion -> Epipolar Sub-Frame Refiner), `HumanCalib` 3D Procrustes + 7-DOF focal-length Bundle Adjustment (handles arbitrary phone heights, tilts, delays, and EIS focal cropping with zero tape/boards), SVD DLT triangulation, rigid bone-length 3D IK, ISB Grood-Suntay 3D knee angles, de Leva vGRF, interactive 3D orbit viewport, OpenSim `.trc`/`.mot` export, and IndexedDB Session Vault.
 
-## Next Milestones (Real-World Validation & V2)
-1. Push to GitHub and deploy to Vercel (`vercel.json` ready).
-2. Film 10-15 football peers, measure reference angles in Kinovea, and publish real MAE/ICC(2,1)/Bland-Altman results.
-3. V2 options: Dual-clip side-by-side compare, WebCodecs annotated MP4 export, optional ONNX drill classifier, and `externalSensorSync` adapter for the team wearable brace.
+## Next Recommended Field Steps (Non-Code)
+1. Deploy `main` to Vercel (`npx vercel --prod` or connect `Sdave49/pitchform` in Vercel Dashboard).
+2. Film 2 real phones ~60 deg apart on 10-15 real athlete trials + 1 hinged mechanical phantom rig to replace placeholder validation CSV with real empirical error bars.
