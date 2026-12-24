@@ -26,6 +26,27 @@ export interface PrivacyMaskGeometry {
   radius: number
 }
 
+export interface RepPeakSnapshot {
+  repIndex: number
+  side: 'left' | 'right' | 'bilateral'
+  peakMs: number
+  label: string
+  dataUrl: string
+}
+
+export interface ExtractionTelemetry {
+  method: 'deterministic_seek' | 'live_stream' | 'reference_trial'
+  targetFps: number
+  effectiveFps: number
+  requestedFrames: number
+  extractedFrames: number
+  missedDetections: number
+  meanInferenceMs: number
+  trimStartSec: number
+  trimEndSec: number
+  strideApplied: boolean
+}
+
 export interface RawCaptureSession {
   schemaVersion: '1.0-capture'
   createdAtIso: string
@@ -41,12 +62,30 @@ export interface RawCaptureSession {
   isDemo?: boolean
   demoLabel?: string
   snapshotDataUrl?: string
+  repSnapshots?: RepPeakSnapshot[]
+  telemetry?: ExtractionTelemetry
   frames: RecordedFrame[]
 }
 
 export interface AppendFrameResult {
   added: boolean
   capped: boolean
+}
+
+export interface ProtractorPoint {
+  x: number
+  y: number
+}
+
+export interface TrimBounds {
+  startSec: number
+  endSec: number
+}
+
+export interface ExtractionSchedule {
+  timestampsSec: number[]
+  effectiveFps: number
+  strideApplied: boolean
 }
 
 function clamp01(value: number): number {
@@ -102,7 +141,7 @@ export function evaluateTrackingQuality(landmarks: readonly LandmarkSample[]): T
       quality: 'poor',
       avgVisibility,
       minVisibility,
-      message: 'Low visibility — improve lighting',
+      message: 'Low visibility - improve lighting',
     }
   }
 
@@ -111,7 +150,7 @@ export function evaluateTrackingQuality(landmarks: readonly LandmarkSample[]): T
       quality: 'warn',
       avgVisibility,
       minVisibility,
-      message: 'Step back — keep hips to ankles framed',
+      message: 'Step back - keep hips to ankles framed',
     }
   }
 
@@ -120,7 +159,7 @@ export function evaluateTrackingQuality(landmarks: readonly LandmarkSample[]): T
       quality: 'warn',
       avgVisibility,
       minVisibility,
-      message: 'Partial leg occlusion — keep knees and ankles clear',
+      message: 'Partial leg occlusion - keep knees and ankles clear',
     }
   }
 
@@ -129,7 +168,7 @@ export function evaluateTrackingQuality(landmarks: readonly LandmarkSample[]): T
       quality: 'warn',
       avgVisibility,
       minVisibility,
-      message: 'Moderate confidence — brighten scene or wear fitted shorts',
+      message: 'Moderate confidence - brighten scene or wear fitted shorts',
     }
   }
 
@@ -213,11 +252,111 @@ export function formatCaptureExportFilename(drillId: DrillId, recordedFps: numbe
   return `pitchform_${drillId}_${safeFps}fps_${datePart}.json`
 }
 
+/**
+ * Computes isotropic 2D interior angle (0..180 deg) at the middle vertex for the paused-frame
+ * interactive coach protractor tool.
+ */
+export function computeProtractorAngleDeg(
+  a: ProtractorPoint,
+  vertex: ProtractorPoint,
+  c: ProtractorPoint,
+  aspectRatio = 1,
+): number | null {
+  if (
+    !Number.isFinite(a.x) ||
+    !Number.isFinite(a.y) ||
+    !Number.isFinite(vertex.x) ||
+    !Number.isFinite(vertex.y) ||
+    !Number.isFinite(c.x) ||
+    !Number.isFinite(c.y)
+  ) {
+    return null
+  }
+  const ar = Number.isFinite(aspectRatio) && aspectRatio > 0 ? aspectRatio : 1
+  const ux = (a.x - vertex.x) * ar
+  const uy = a.y - vertex.y
+  const vx = (c.x - vertex.x) * ar
+  const vy = c.y - vertex.y
+  const magU = Math.hypot(ux, uy)
+  const magV = Math.hypot(vx, vy)
+  if (magU < 1e-6 || magV < 1e-6) return null
+
+  const cosTheta = Math.max(-1, Math.min(1, (ux * vx + uy * vy) / (magU * magV)))
+  return (Math.acos(cosTheta) * 180) / Math.PI
+}
+
+/**
+ * Sanitizes clip In/Out trim handles into valid [startSec, endSec] bounds.
+ */
+export function buildTrimBounds(
+  inSec: number | null,
+  outSec: number | null,
+  durationSec: number,
+): TrimBounds {
+  const safeDur = Number.isFinite(durationSec) && durationSec > 0 ? durationSec : 0
+  if (safeDur <= 0) return { startSec: 0, endSec: 0 }
+
+  let start = inSec !== null && Number.isFinite(inSec) ? Math.max(0, Math.min(safeDur, inSec)) : 0
+  let end =
+    outSec !== null && Number.isFinite(outSec) ? Math.max(0, Math.min(safeDur, outSec)) : safeDur
+
+  if (end <= start + 0.05) {
+    start = 0
+    end = safeDur
+  }
+  return { startSec: start, endSec: end }
+}
+
+/**
+ * Generates deterministic frame timestamps for 0-drop offline video extraction.
+ * If the clip span exceeds maxFrames at targetFps, uniformly adjusts stride so the entire
+ * trimmed interval is still covered cleanly.
+ */
+export function buildExtractionSchedule(
+  startSec: number,
+  endSec: number,
+  targetFps: number,
+  maxFrames: number = MAX_RECORDED_FRAMES,
+): ExtractionSchedule {
+  const safeFps = Number.isFinite(targetFps) && targetFps > 0 ? Math.min(480, targetFps) : 60
+  const safeCap = Math.max(2, Math.floor(maxFrames))
+  const safeStart = Number.isFinite(startSec) && startSec >= 0 ? startSec : 0
+  const safeEnd = Number.isFinite(endSec) && endSec > safeStart ? endSec : safeStart
+
+  const span = safeEnd - safeStart
+  if (span <= 0) {
+    return { timestampsSec: [], effectiveFps: safeFps, strideApplied: false }
+  }
+
+  const rawCount = Math.floor(span * safeFps) + 1
+  if (rawCount <= safeCap) {
+    const timestampsSec: number[] = []
+    for (let i = 0; i < rawCount; i += 1) {
+      const t = Math.min(safeEnd, safeStart + i / safeFps)
+      if (timestampsSec.length === 0 || t > timestampsSec[timestampsSec.length - 1] + 1e-6) {
+        timestampsSec.push(t)
+      }
+    }
+    return { timestampsSec, effectiveFps: safeFps, strideApplied: false }
+  }
+
+  const step = span / (safeCap - 1)
+  const timestampsSec = Array.from({ length: safeCap }, (_, i) =>
+    Math.min(safeEnd, safeStart + i * step),
+  )
+  return {
+    timestampsSec,
+    effectiveFps: 1 / step,
+    strideApplied: true,
+  }
+}
+
 export function appendRecordedFrame(
   buffer: RecordedFrame[],
   timestampMs: number,
   landmarks: readonly LandmarkSample[],
   maxFrames: number = MAX_RECORDED_FRAMES,
+  worldLandmarks?: readonly LandmarkSample[] | null,
 ): AppendFrameResult {
   if (buffer.length >= maxFrames) {
     return { added: false, capped: true }
@@ -231,7 +370,7 @@ export function appendRecordedFrame(
     return { added: false, capped: false }
   }
 
-  buffer.push({
+  const entry: RecordedFrame = {
     timestampMs,
     landmarks: landmarks.map((lm) => ({
       x: lm.x,
@@ -239,7 +378,18 @@ export function appendRecordedFrame(
       z: lm.z,
       visibility: lm.visibility,
     })),
-  })
+  }
+
+  if (worldLandmarks && worldLandmarks.length > 0) {
+    entry.worldLandmarks = worldLandmarks.map((lm) => ({
+      x: lm.x,
+      y: lm.y,
+      z: lm.z,
+      visibility: lm.visibility,
+    }))
+  }
+
+  buffer.push(entry)
 
   return {
     added: true,

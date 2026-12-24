@@ -1,5 +1,4 @@
-import { FilesetResolver, PoseLandmarker } from '@mediapipe/tasks-vision'
-import type { PoseLandmarkerResult } from '@mediapipe/tasks-vision'
+import type { FilesetResolver, PoseLandmarker, PoseLandmarkerResult } from '@mediapipe/tasks-vision'
 import type { LandmarkSample, ModelQuality } from '../types/report'
 
 type WasmFileset = Awaited<ReturnType<typeof FilesetResolver.forVisionTasks>>
@@ -81,6 +80,9 @@ export class PitchFormPoseTracker {
     delegates: ReadonlyArray<'GPU' | 'CPU'>,
     token: number,
   ): Promise<boolean> {
+    const mp = await import('@mediapipe/tasks-vision')
+    if (token !== this.initToken) return false
+
     const base = normalizeBaseUrl(import.meta.env.BASE_URL)
     const localWasmUrl = `${base}wasm`
     const localModelUrl = `${base}models/pose_landmarker_${quality}.task`
@@ -106,12 +108,12 @@ export class PitchFormPoseTracker {
         try {
           let vision = this.visionCache.get(attempt.wasmUrl)
           if (!vision) {
-            vision = await FilesetResolver.forVisionTasks(attempt.wasmUrl)
+            vision = await mp.FilesetResolver.forVisionTasks(attempt.wasmUrl)
             if (token !== this.initToken) return false
             this.visionCache.set(attempt.wasmUrl, vision)
           }
 
-          const instance = await PoseLandmarker.createFromOptions(vision, {
+          const instance = await mp.PoseLandmarker.createFromOptions(vision, {
             baseOptions: {
               modelAssetPath: attempt.modelUrl,
               delegate,
@@ -166,10 +168,6 @@ export class PitchFormPoseTracker {
     return this.createWithDelegate(quality, ['GPU', 'CPU'], token)
   }
 
-  /**
-   * Re-initializes tracker state cleanly before a deterministic offline clip extraction
-   * so poses from a previous clip do not carry over across temporal buffers.
-   */
   async resetForNewClip(): Promise<boolean> {
     const quality = this.currentQuality
     const delegates: ReadonlyArray<'GPU' | 'CPU'> = this.gpuFailoverTriggered
@@ -210,9 +208,6 @@ export class PitchFormPoseTracker {
     }
   }
 
-  /**
-   * Full detection output returning 2D landmarks, 3D metric worldLandmarks, latency, and delegate.
-   */
   detectPoseFrame(video: HTMLVideoElement, timestampMs: number): PoseDetectionOutput | null {
     if (
       this.isRecovering ||
@@ -264,9 +259,6 @@ export class PitchFormPoseTracker {
     }
   }
 
-  /**
-   * Backward-compatible convenience wrapper returning only 2D landmarks.
-   */
   detectFrame(video: HTMLVideoElement, timestampMs: number): LandmarkSample[] | null {
     return this.detectPoseFrame(video, timestampMs)?.landmarks ?? null
   }
